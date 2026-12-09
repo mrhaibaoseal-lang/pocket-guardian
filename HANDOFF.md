@@ -1,7 +1,7 @@
 # HANDOFF.md — 跨工具／跨模型交接紀錄
 
-> **最後更新時間**：2026-11-22 (UTC+8)
-> **最後更新 Agent**：Claude Code（雲端 session）— T2.20 雲端寫入成功後立即刷新小工具
+> **最後更新時間**：2026-12-09 (UTC+8)
+> **最後更新 Agent**：Claude Code（Sonnet 5.5）— 小工具支援 Worker 密語（分支 fix/widget-ingest-token）
 > **專案路徑**：`C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger`
 > **Git 分支與最新狀態**：`main`（已同步寫入主工作區並推送 `origin/main` 觸發 IPA 打包）
 > **Cloudflare Worker 線上版本**：`https://pocket-guardian-api.mr-haibaoseal.workers.dev` (Version ID: `4cffd974-ab18-43bf-b6b4-09933f8f1385`，2026-11-22 部署，含 `4c0fdd1` 校正修正與 `e7c72a9` 手續費；前版可 Rollback ID: `e1c0f72e-03fd-498e-af07-849dab5ef446`)
@@ -9,6 +9,16 @@
 > - `C:\Users\mrhai\Downloads\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.cline\worktrees\40249\smart-ledger\PocketGuardian-SideStore.ipa`
+
+---
+
+## 2026-12-09：小工具支援 Worker 密語（X-Ingest-Token）— 待 push／CI 驗證
+
+- **背景**：Worker 已設 `INGEST_TOKEN`，沒帶密語一律 401，小工具與其快速記帳因此失效。
+- **做法（不用 App Group，因為免費簽名／FlareStore 憑證不保證含 App Group，見 PLAN.md）**：`targets/widget/PocketGuardianWidget.swift` 改用 `AppIntentConfiguration` + `PocketConfigIntent`，使用者長按小工具 → 編輯 → 「密語」欄位貼上；密語存在 widget extension 自己的 `UserDefaults.standard`（`PG_INGEST_TOKEN_V1`），兩個小工具共用，任一個貼過即可。
+- `fetchLatest` 與 `QuickWidgetExpenseIntent` 有密語就帶 `X-Ingest-Token`；收到 401 時沿用快取，並在畫面顯示「長按小工具 → 編輯，貼上密語」（旗標 `PG_WIDGET_AUTH_FAILED_V1`，成功一次即清除）。
+- **沒動**：App 本體、`targets/app-intents/`（三個捷徑 intent 仍靠網址 `?token=`）、Worker、D1。密語不在任何程式碼或文件裡。
+- **驗證**：`tsc --noEmit`、`vitest run`（112 通過）已跑；Swift 無法在 Windows 編譯，需看 CI 打包結果。裝好新 IPA 後要先移除舊小工具再重新加入。
 
 ---
 

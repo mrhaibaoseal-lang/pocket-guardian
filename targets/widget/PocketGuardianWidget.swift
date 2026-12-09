@@ -32,6 +32,49 @@ enum PocketWidgetStorage {
     private static let statusKey = "PG_WIDGET_STATUS_TEXT_V2"
     private static let statusTimeKey = "PG_WIDGET_STATUS_TIME_V2"
     private static let fetchedAtKey = "PG_WIDGET_FETCHED_AT_V2"
+    private static let tokenKey = "PG_INGEST_TOKEN_V1"
+    private static let authFailedKey = "PG_WIDGET_AUTH_FAILED_V1"
+
+    /// The 密語 only lives in this phone's widget storage (never in code, never uploaded anywhere).
+    static func ingestToken() -> String {
+        (UserDefaults.standard.string(forKey: tokenKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Remember a token typed into the widget's edit screen. An empty field keeps the last saved one.
+    static func adoptToken(_ typed: String?) {
+        let trimmed = (typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            UserDefaults.standard.set(trimmed, forKey: tokenKey)
+        }
+    }
+
+    /// True when the last request was refused with 401 (no token yet, or a wrong one).
+    static func authFailed() -> Bool {
+        UserDefaults.standard.bool(forKey: authFailedKey)
+    }
+
+    static func setAuthFailed(_ failed: Bool) {
+        UserDefaults.standard.set(failed, forKey: authFailedKey)
+    }
+
+    static let tokenHint = "長按小工具 → 編輯，貼上密語"
+
+    static func currentHint() -> String? {
+        authFailed() ? tokenHint : nil
+    }
+
+    static func addAuthHeader(_ request: inout URLRequest) {
+        let token = ingestToken()
+        if !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "X-Ingest-Token")
+        }
+    }
+
+    static func saveStatus(_ text: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(text, forKey: statusKey)
+        defaults.set(Date().timeIntervalSince1970, forKey: statusTimeKey)
+    }
 
     static let fallbackPayload = WidgetSummaryPayload(
         totalBalance: 0,
@@ -106,10 +149,18 @@ enum PocketWidgetFetcher {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 8
 
+        PocketWidgetStorage.addAuthHeader(&request)
+
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+                // No / wrong 密語: keep showing the cached numbers and let the widget print a hint.
+                PocketWidgetStorage.setAuthFailed(true)
+                return PocketWidgetStorage.loadCachedPayload()
+            }
             if let decoded = try? JSONDecoder().decode(WidgetApiResponse.self, from: data),
                let widget = decoded.widget {
+                PocketWidgetStorage.setAuthFailed(false)
                 PocketWidgetStorage.savePayload(widget, statusText: statusOverride)
                 return widget
             }
@@ -177,6 +228,7 @@ struct QuickWidgetExpenseIntent: AppIntent {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 8
+        PocketWidgetStorage.addAuthHeader(&request)
 
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
         let payload: [String: Any] = [
@@ -188,9 +240,13 @@ struct QuickWidgetExpenseIntent: AppIntent {
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            if let decoded = try? JSONDecoder().decode(WidgetApiResponse.self, from: data),
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+                PocketWidgetStorage.setAuthFailed(true)
+                PocketWidgetStorage.saveStatus("⚠️ 未記帳，請設定密語")
+            } else if let decoded = try? JSONDecoder().decode(WidgetApiResponse.self, from: data),
                let widget = decoded.widget {
+                PocketWidgetStorage.setAuthFailed(false)
                 PocketWidgetStorage.savePayload(widget, statusText: "✓ \(merchant) -$\(amount)")
             } else {
                 _ = await PocketWidgetFetcher.fetchLatest(statusOverride: "✓ \(merchant) -$\(amount)")
@@ -206,41 +262,60 @@ struct QuickWidgetExpenseIntent: AppIntent {
 
 // MARK: - Timeline Provider
 
+/// Shown when the user long-presses a widget → 編輯小工具. Pasting the 密語 here lets the widget
+/// talk to the locked Worker. iOS keeps it on this phone only.
+struct PocketConfigIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "小工具設定"
+    static var description = IntentDescription("貼上 App「設定」頁 X-Ingest-Token 欄位的那串密語，小工具才讀得到最新額度。只存在這支手機上。")
+
+    @Parameter(title: "密語", description: "貼上 App「設定」頁 X-Ingest-Token 欄位的那串字。只存在這支手機上，沒有填的話小工具只會顯示舊資料。")
+    var token: String?
+
+    init() {}
+}
+
 struct PocketEntry: TimelineEntry {
     let date: Date
     let payload: WidgetSummaryPayload
     let statusText: String?
+    var hint: String? = nil
 }
 
-struct PocketProvider: TimelineProvider {
+struct PocketProvider: AppIntentTimelineProvider {
+    typealias Intent = PocketConfigIntent
+
     func placeholder(in context: Context) -> PocketEntry {
         PocketEntry(date: Date(), payload: PocketWidgetStorage.loadCachedPayload(), statusText: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (PocketEntry) -> Void) {
-        completion(PocketEntry(date: Date(), payload: PocketWidgetStorage.loadCachedPayload(), statusText: PocketWidgetStorage.recentStatusText()))
+    func snapshot(for configuration: PocketConfigIntent, in context: Context) async -> PocketEntry {
+        PocketWidgetStorage.adoptToken(configuration.token)
+        return PocketEntry(
+            date: Date(),
+            payload: PocketWidgetStorage.loadCachedPayload(),
+            statusText: PocketWidgetStorage.recentStatusText(),
+            hint: PocketWidgetStorage.currentHint()
+        )
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<PocketEntry>) -> Void) {
+    func timeline(for configuration: PocketConfigIntent, in context: Context) async -> Timeline<PocketEntry> {
+        PocketWidgetStorage.adoptToken(configuration.token)
+
         // Only skip the network when an intent saved a payload a moment ago. Kept short so the
         // app's follow-up reloads (0s / 1.5s / 3.5s) can still pick up an upload that landed late.
-        if PocketWidgetStorage.isFreshWithin(seconds: 1) {
-            let now = Date()
-            let cached = PocketWidgetStorage.loadCachedPayload()
-            let status = PocketWidgetStorage.recentStatusText()
-            let nextRefresh = Calendar.current.date(byAdding: .minute, value: 10, to: now) ?? now.addingTimeInterval(600)
-            completion(Timeline(entries: [PocketEntry(date: now, payload: cached, statusText: status)], policy: .after(nextRefresh)))
-            return
+        var payload = PocketWidgetStorage.loadCachedPayload()
+        if !PocketWidgetStorage.isFreshWithin(seconds: 1) {
+            payload = await PocketWidgetFetcher.fetchLatest()
         }
-
-        Task {
-            let fresh = await PocketWidgetFetcher.fetchLatest()
-            let now = Date()
-            let status = PocketWidgetStorage.recentStatusText()
-            let nextRefresh = Calendar.current.date(byAdding: .minute, value: 10, to: now) ?? now.addingTimeInterval(600)
-            let timeline = Timeline(entries: [PocketEntry(date: now, payload: fresh, statusText: status)], policy: .after(nextRefresh))
-            completion(timeline)
-        }
+        let now = Date()
+        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 10, to: now) ?? now.addingTimeInterval(600)
+        let entry = PocketEntry(
+            date: now,
+            payload: payload,
+            statusText: PocketWidgetStorage.recentStatusText(),
+            hint: PocketWidgetStorage.currentHint()
+        )
+        return Timeline(entries: [entry], policy: .after(nextRefresh))
     }
 }
 
@@ -449,10 +524,10 @@ struct PocketGuardianWidgetEntryView: View {
                 .widgetAccentable()
             BudgetBar(fraction: budgetFraction, color: budgetColor)
                 .padding(.top, 2)
-            Text("今日可用 \(formatIntMoney(entry.payload.todayLeft))")
+            Text(entry.hint ?? "今日可用 \(formatIntMoney(entry.payload.todayLeft))")
                 .font(.system(size: 12, weight: .regular))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(entry.hint == nil ? Color.secondary : PG.warning)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }
@@ -548,6 +623,9 @@ struct PocketQuickAddWidgetEntryView: View {
     @Environment(\.widgetFamily) var family
 
     var statusLabel: String {
+        if let hint = entry.hint {
+            return hint
+        }
         if let status = entry.statusText, !status.isEmpty {
             return cleanStatus(status)
         }
@@ -572,9 +650,9 @@ struct PocketQuickAddWidgetEntryView: View {
     var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             VStack(alignment: .leading, spacing: 0) {
-                Text("總餘額")
+                Text(entry.hint == nil ? "總餘額" : "請設定密語")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(entry.hint == nil ? Color.secondary : PG.warning)
                 Text(formatMoney(entry.payload.displayTotalBalance))
                     .font(.system(size: 20, weight: .bold))
                     .monospacedDigit()
@@ -607,8 +685,9 @@ struct PocketQuickAddWidgetEntryView: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(statusLabel)
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(entry.hint == nil ? Color.secondary : PG.warning)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.6)
                     HStack(spacing: 8) {
                         Label(formatMoney(entry.payload.bank), systemImage: "building.columns.fill")
                         Label(formatMoney(entry.payload.cash), systemImage: "wallet.bifold.fill")
@@ -732,7 +811,7 @@ struct PocketGuardianWidget: Widget {
     let kind: String = "PocketGuardianWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: PocketProvider()) { entry in
+        AppIntentConfiguration(kind: kind, intent: PocketConfigIntent.self, provider: PocketProvider()) { entry in
             PocketGuardianWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("總餘額")
@@ -751,7 +830,7 @@ struct PocketQuickBookkeepingWidget: Widget {
     let kind: String = "PocketQuickBookkeepingWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: PocketProvider()) { entry in
+        AppIntentConfiguration(kind: kind, intent: PocketConfigIntent.self, provider: PocketProvider()) { entry in
             PocketQuickAddWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("快速記帳")
