@@ -50,6 +50,36 @@ enum ShortcutSourceOption: String, AppEnum {
     ]
 }
 
+/// Sends a request and turns every failure (no network, HTTP 401 / non-2xx, `{"ok":false}`) into a
+/// plain message so a shortcut never reports success for a request the Worker did not accept.
+enum ShortcutHTTPGuard {
+    static func send(_ request: URLRequest, failPrefix: String) async -> (data: Data, failure: String?) {
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return (data, failure(response: response, data: data, failPrefix: failPrefix))
+        } catch {
+            return (Data(), "\(failPrefix)：連不上伺服器（\(error.localizedDescription)）")
+        }
+    }
+
+    static func failure(response: URLResponse, data: Data, failPrefix: String) -> String? {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let serverError = json?["error"] as? String
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 {
+                return "\(failPrefix)：密語錯誤或沒填，請在捷徑網址最後加上 ?token=密語"
+            }
+            if !(200..<300).contains(http.statusCode) {
+                return "\(failPrefix)：伺服器回應 \(http.statusCode)" + (serverError.map { "（\($0)）" } ?? "")
+            }
+        }
+        if let ok = json?["ok"] as? Bool, ok == false {
+            return "\(failPrefix)：\(serverError ?? "伺服器拒絕了這個請求")"
+        }
+        return nil
+    }
+}
+
 @available(iOS 17.0, *)
 struct IngestNotificationIntent: AppIntent {
     static var title: LocalizedStringResource = "🛡️ 智慧入帳"
@@ -269,7 +299,26 @@ struct IngestNotificationIntent: AppIntent {
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let sent = await ShortcutHTTPGuard.send(request, failPrefix: "❌ 沒記到")
+        if let failure = sent.failure {
+            let failModel = IngestSnippetModel(
+                status: "error",
+                badgeText: "沒記到",
+                merchant: failure,
+                category: "這筆沒有進帳本，請修正後再試一次",
+                amountText: "✕",
+                isIncome: false,
+                todayLeft: nil,
+                batteryPercent: nil,
+                bankBalance: nil
+            )
+            return .result(
+                value: failure,
+                dialog: IntentDialog(stringLiteral: failure),
+                view: IngestResultSnippetView(model: failModel)
+            )
+        }
+        let data = sent.data
         WidgetCenter.shared.reloadAllTimelines()
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let message = (json["message"] as? String) ?? "✅ 已傳送至靠北我錢呢"
@@ -594,7 +643,11 @@ struct CheckSafeToSpendIntent: AppIntent {
         guard let url = URL(string: summaryUrl) else {
             return .result(value: "網址錯誤", dialog: "⚠️ 網址錯誤")
         }
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let sent = await ShortcutHTTPGuard.send(URLRequest(url: url), failPrefix: "❌ 沒查到")
+        if let failure = sent.failure {
+            return .result(value: failure, dialog: IntentDialog(stringLiteral: failure))
+        }
+        let data = sent.data
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let widget = json["widget"] as? [String: Any],
            let todayLeft = widget["todayLeft"] as? Int,
@@ -638,7 +691,11 @@ struct QuickRecordExpenseIntent: AppIntent {
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let sent = await ShortcutHTTPGuard.send(request, failPrefix: "❌ 沒記到")
+        if let failure = sent.failure {
+            return .result(value: failure, dialog: IntentDialog(stringLiteral: failure))
+        }
+        let data = sent.data
         WidgetCenter.shared.reloadAllTimelines()
 
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
