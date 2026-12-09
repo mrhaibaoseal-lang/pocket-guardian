@@ -18,6 +18,7 @@
 - **做法（不用 App Group，因為免費簽名／FlareStore 憑證不保證含 App Group，見 PLAN.md）**：`targets/widget/PocketGuardianWidget.swift` 改用 `AppIntentConfiguration` + `PocketConfigIntent`，使用者長按小工具 → 編輯 → 「密語」欄位貼上；密語存在 widget extension 自己的 `UserDefaults.standard`（`PG_INGEST_TOKEN_V1`），兩個小工具共用，任一個貼過即可。
 - `fetchLatest` 與 `QuickWidgetExpenseIntent` 有密語就帶 `X-Ingest-Token`；收到 401 時沿用快取，並在畫面顯示「長按小工具 → 編輯，貼上密語」（旗標 `PG_WIDGET_AUTH_FAILED_V1`，成功一次即清除）。
 - **沒動**：App 本體、`targets/app-intents/`（三個捷徑 intent 仍靠網址 `?token=`）、Worker、D1。密語不在任何程式碼或文件裡。
+- **同日追加（分支 fix/shortcut-401，待 push／CI）**：`targets/app-intents/PocketGuardianShortcuts.swift` 的三個捷徑 intent（智慧入帳、快速記一筆、查詢安全額度）新增 `ShortcutHTTPGuard`：檢查 HTTP 狀態碼與 `{"ok":false}`。401 顯示「❌ 沒記到：密語錯誤或沒填，請在捷徑網址最後加上 ?token=密語」，其他非 2xx／連線失敗顯示「❌ 沒記到：原因」，不再誤報「已傳送」。其餘行為不變。
 - **驗證**：`tsc --noEmit`、`vitest run`（112 通過）已跑；Swift 無法在 Windows 編譯，需看 CI 打包結果。裝好新 IPA 後要先移除舊小工具再重新加入。
 
 ---
