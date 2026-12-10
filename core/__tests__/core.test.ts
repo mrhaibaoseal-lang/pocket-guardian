@@ -1083,3 +1083,125 @@ describe('real-device iOS 27 Shortcut screenshot & variable wiring regressions (
     expect(merged.events[0].status).toBe('new_tx');
   });
 });
+
+// --- 2026-12 漏帳修正：玉山帳戶異動通知、同金額真實重複、手續費 ---
+const ACCOUNT_IN_300 = [
+  '詳細內容',
+  '台幣帳戶金額異動～存台幣300元',
+  '帳號:未五碼83151',
+  '交易時間:2026-11-17 15:31:52',
+  '存提:存',
+  '摘要:網路非約轉帳',
+  '金額:台幣300元',
+  '開通「行動銀行驗證碼」功能,帳只需在',
+  'App內收取行動銀行驗證碼,一鍵直接帶入,',
+  '安全又快速！',
+].join('\n');
+const accountOut = (amount: string, time: string, memo = '網路非約轉帳') =>
+  `台幣帳戶金額異動～提台幣${amount}元\n帳號:末五碼83151\n交易時間:${time}\n存提:提\n摘要:${memo}\n金額:台幣${amount}元`;
+const transferShot = (time: string, amount: string, fee?: string) =>
+  [
+    '交易成功',
+    time,
+    '轉帳金額',
+    amount,
+    ...(fee ? ['手續費', fee] : []),
+    '轉入對象',
+    '013 國泰世華商業銀行',
+    '********35481',
+    '自己帳號',
+    '808 玉山商業銀行',
+    '********83151',
+  ].join('\n');
+const bankOut = (l: MemoryLedger) =>
+  l.data.transactions.filter((t) => !t.deletedAt && t.accountId === 'bank' && t.type === 'expense');
+
+describe('玉山帳戶異動通知', () => {
+  it('reads 存 as an incoming transfer instead of discarding it as an OTP', () => {
+    const p = parseEvent('transfer_page', { text: ACCOUNT_IN_300 }, T0, '83151');
+    expect(p.kind).toBe('transfer_in');
+    expect(p.amount).toBe(300);
+    expect(p.timeSource).toBe('absolute');
+    expect(p.occurredAt).toBe('2026-11-17T07:31:52.000Z');
+  });
+
+  it('reads 提 with a transfer memo as an outgoing transfer', () => {
+    const p = parseEvent('efingo', { text: accountOut('1,094', '2026-11-23 10:00:05') }, T0, '83151');
+    expect(p.kind).toBe('transfer_out');
+    expect(p.amount).toBe(1094);
+  });
+
+  it('ignores 提 that is a card spend (the 簽帳金融卡消費 notification books it)', () => {
+    const p = parseEvent('efingo', { text: accountOut('130', '2026-11-23 10:00:05', '金融卡消費') }, T0, '83151');
+    expect(p.kind).toBe('ignored');
+  });
+
+  it('still drops real OTP messages', () => {
+    expect(looksLikeOtp('簽帳金融卡3Ｄ網路認證密碼\n本次交易的網頁識別碼及交易驗證碼,請點擊訊息確認')).toBe(true);
+  });
+
+  it('records an incoming transfer once even if the notification arrives twice', () => {
+    const l = ledger();
+    expect(l.ingest('efingo', { text: ACCOUNT_IN_300 }, T0).status).toBe('new_tx');
+    expect(l.ingest('efingo', { text: ACCOUNT_IN_300 }, plus(T0, 30)).status).toBe('duplicate');
+    expect(computeBalances(l.data.settings, l.data.transactions).bank).toBe(20300);
+  });
+
+  it('merges a manual bank income with the notification instead of counting it twice', () => {
+    const l = ledger();
+    l.upsert({ ...createManualExpense({ id: 'inc', amount: 300, method: 'debit_card', occurredAt: '2026-11-17T07:40:00.000Z', now: T0 }), type: 'income', frontendSlot: null, isLocked: true, category: '收入' });
+    expect(l.ingest('efingo', { text: ACCOUNT_IN_300 }, T0).status).toBe('merged');
+    expect(computeBalances(l.data.settings, l.data.transactions).bank).toBe(20300);
+  });
+});
+
+describe('transfers: real repeats are kept, fees land in the bank', () => {
+  it('two screenshots of different transfers with the same amount and payee are two transfers', () => {
+    const l = ledger();
+    expect(l.ingest('transfer_page', { text: transferShot('2026-11-09 23:14:05', '1,000') }, T0).status).toBe('new_tx');
+    expect(l.ingest('transfer_page', { text: transferShot('2026-11-09 23:15:40', '1,000') }, plus(T0, 60)).status).toBe('new_tx');
+    expect(bankOut(l)).toHaveLength(2);
+  });
+
+  it('two account-change notifications of 1010 at different times are two transfers', () => {
+    const l = ledger();
+    l.ingest('efingo', { text: accountOut('1,010', '2026-11-09 23:14:05') }, T0);
+    l.ingest('efingo', { text: accountOut('1,010', '2026-11-09 23:15:10') }, plus(T0, 65));
+    expect(bankOut(l)).toHaveLength(2);
+  });
+
+  it('screenshot (1000) then notification (1010) = one transfer + a 10 bank fee', () => {
+    const l = ledger();
+    l.ingest('transfer_page', { text: transferShot('2026-11-09 23:14:05', '1,000') }, T0);
+    expect(l.ingest('efingo', { text: accountOut('1,010', '2026-11-09 23:14:05') }, plus(T0, 5)).status).toBe('merged');
+    expect(bankOut(l).map((t) => t.amount).sort((a, b) => a - b)).toEqual([10, 1000]);
+    expect(computeBalances(l.data.settings, l.data.transactions).bank).toBe(20000 - 1010);
+  });
+
+  it('notification (1010) then screenshot showing the fee = one transfer + one fee', () => {
+    const l = ledger();
+    l.ingest('efingo', { text: accountOut('1,010', '2026-11-09 23:14:05') }, T0);
+    expect(l.ingest('transfer_page', { text: transferShot('2026-11-09 23:14:05', '1,000', '10') }, plus(T0, 20)).status).toBe('merged');
+    expect(bankOut(l).map((t) => t.amount).sort((a, b) => a - b)).toEqual([10, 1000]);
+    expect(computeBalances(l.data.settings, l.data.transactions).bank).toBe(20000 - 1010);
+  });
+
+  it('restoring from the trash on the phone wins over the cloud copy', () => {
+    const tx = createManualExpense({ id: 'r1', amount: 50, method: 'cash', occurredAt: T0, now: T0 });
+    const cloud = ledger();
+    cloud.upsert({ ...tx, deletedAt: T0 });
+    const local = ledger();
+    local.upsert(tx);
+    const { merged } = mergeLedgerData(local.data, cloud.data);
+    expect(merged.transactions.find((t) => t.id === 'r1')?.deletedAt).toBeNull();
+  });
+
+  it('a merge upload keeps shortcut entries the phone has not pulled yet', () => {
+    const cloud = ledger();
+    const phone = new MemoryLedger(JSON.parse(JSON.stringify(cloud.data)));
+    cloud.ingest('efingo', { text: '簽帳金融卡消費 35元通知' }, T0);
+    phone.upsert(createManualExpense({ id: 'm', amount: 80, method: 'cash', occurredAt: T0, now: T0 }));
+    const { merged } = mergeLedgerData(phone.data, cloud.data);
+    expect(merged.transactions.map((t) => t.amount).sort((a, b) => a - b)).toEqual([35, 80]);
+  });
+});

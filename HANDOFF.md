@@ -1,7 +1,7 @@
 # HANDOFF.md — 跨工具／跨模型交接紀錄
 
-> **最後更新時間**：2026-12-09 (UTC+8)
-> **最後更新 Agent**：Claude Code（Sonnet 5.5）— 小工具支援 Worker 密語（分支 fix/widget-ingest-token）
+> **最後更新時間**：2026-12-11 (UTC+8)
+> **最後更新 Agent**：Claude Code（Opus 5.5）— 漏帳修正（分支 claude/project-thread-ltent1，待合併＋Worker 部署）
 > **專案路徑**：`C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger`
 > **Git 分支與最新狀態**：`main`（已同步寫入主工作區並推送 `origin/main` 觸發 IPA 打包）
 > **Cloudflare Worker 線上版本**：`https://pocket-guardian-api.mr-haibaoseal.workers.dev` (Version ID: `4cffd974-ab18-43bf-b6b4-09933f8f1385`，2026-11-22 部署，含 `4c0fdd1` 校正修正與 `e7c72a9` 手續費；前版可 Rollback ID: `e1c0f72e-03fd-498e-af07-849dab5ef446`)
@@ -9,6 +9,23 @@
 > - `C:\Users\mrhai\Downloads\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.cline\worktrees\40249\smart-ledger\PocketGuardian-SideStore.ipa`
+
+---
+
+## 2026-12-11：漏帳修正（分支 `claude/project-thread-ltent1`）— 待合併、待 `wrangler deploy`、待 IPA
+
+- **對帳結果**（玉山 11/1–12/9 vs D1）：105 筆對上 71 筆。11/9 的「連加*北 20×2」和「國世銀 1010×2」都是真實交易，App 也都有記到，沒有被去重吃掉。真正漏記的是沒截圖的轉帳／轉入（11/3 +985、11/21 −359 −450、11/23 −1094 +540、11/30 −1215 +2000、12/5 −237）。對照表：`/mnt/project-files/reconcile/對帳結果-2026-11-01_12-09.md`（專案共用資料夾）。
+- **根因 1**：玉山「台幣帳戶金額異動～存／提台幣N元」通知的頁尾有「行動銀行驗證碼」廣告字樣，`looksLikeOtp` 把整則當成驗證碼丟掉（收訊紀錄 11/17 300 元那筆可以看到）。
+  - 修：`core/parsers.ts` 新增 `parseAccountChange`／`looksLikeAccountChange`，並在驗證碼判斷之前執行。「存」記成轉入；「提」只有在摘要是轉帳類（轉帳／匯款／跨行／非約／約定…）時才記成轉出；刷卡類略過，交給「簽帳金融卡消費」通知記帳，避免重複；ATM／現金類略過。帶交易時間就用銀行時間（absolute）。Worker 遇到這種通知不再交給 AI 重猜。
+- **根因 2（風險，這次沒有實際發生）**：同金額轉帳 3 分鐘內一律算重複。
+  - 修：`core/dedupe.ts`：兩邊都有銀行時間、而且相差超過 1 秒，就算兩筆不同的轉帳。轉帳配對允許「銀行通知金額＝截圖本金＋手續費（10／15 或截圖上的手續費）」，配對後本金留在轉帳上，差額自動記成一筆銀行手續費（`decision.fee` → `createTransferFee`）。轉入通知會和 30 分鐘內同金額的手動銀行收入合併。
+- **根因 3**：App 每次改帳都用 `replace:true` 整本覆蓋 D1，會蓋掉捷徑剛記、App 還沒拉回來的帳。
+  - 修：`src/store/useLedger.tsx`：一般修改改成合併上傳。永久刪除、清空回收桶、刪收件匣這三種要讓雲端忘記的操作，會記下 id（`POCKET_GUARDIAN_PURGED_IDS_V1`），先拉雲端合併再整本上傳。「備份到雲端」也會先合併，讀不到雲端時就不備份。只有「帳本歸零」還是直接覆蓋。`mergeLedgerData` 的 `deletedAt` 改成以手機為準，從回收桶還原才傳得到雲端。
+- **手續費**：快速記帳時，如果分類或名稱含「手續費」卻選了現金，會自動改記到銀行帳戶。
+- **驗證**：`tsc --noEmit` 通過；`vitest run` 76/76 通過（新增 12 項）；esbuild 打包 Worker 成功。尚未實機驗證。
+- **使用者要做的事**：① 合併 PR → 觸發 IPA；② 在 `cloudflare-worker/` 執行 `wrangler deploy`（解析修正要部署 Worker 才會對捷徑生效）；③ 確認 iOS 捷徑自動化有涵蓋玉山「帳戶金額異動」通知（不只消費通知）。
+- **還沒做（要先經使用者確認，因為會改到帳本資料）**：補記上面漏掉的轉帳、還原 12/8 那筆 50 元、修正 Claude 訂閱的金額（App 記 662，銀行是 639）、把 11/9 兩筆 10 元手續費從現金改到銀行。
+- **注意**：`GET /api/state` 不是唯讀（loadLedger 會把整理過的帳本寫回）。要唯讀請用 `wrangler d1 execute pocket-guardian-db --remote --json --command "SELECT data_json FROM ledger_snapshot WHERE id='default'"`。
 
 ---
 

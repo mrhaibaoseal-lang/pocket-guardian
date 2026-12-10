@@ -40,6 +40,9 @@ const META_KEY = 'POCKET_GUARDIAN_META_V3_2';
 // Missing (first launch after this was added) is treated as '1' when a local ledger exists,
 // so a cloud copy that drifted under the old fire-and-forget upload gets repaired once.
 const PENDING_PUSH_KEY = 'POCKET_GUARDIAN_PENDING_PUSH_V1';
+// Ids removed for good on this phone (永久刪除／清空回收桶／刪收件匣) that the cloud may still hold.
+// Cloud copies of these are dropped when merging, until a full upload confirms the cloud no longer has them.
+const PURGED_KEY = 'POCKET_GUARDIAN_PURGED_IDS_V1';
 const CLOUD_TIMEOUT_MS = 15000;
 const PUSH_FAIL_NOTICE_AFTER = 3;
 
@@ -169,6 +172,25 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const pushGenRef = useRef<number>(0);
   const pushChainRef = useRef<Promise<void>>(Promise.resolve());
   const pushFailStreakRef = useRef<number>(0);
+  const purgedRef = useRef<{ tx: string[]; ev: string[] }>({ tx: [], ev: [] });
+
+  const savePurged = useCallback((next: { tx: string[]; ev: string[] }) => {
+    purgedRef.current = next;
+    AsyncStorage.setItem(PURGED_KEY, JSON.stringify(next)).catch(() => undefined);
+  }, []);
+
+  /** Drop cloud copies of what this phone deleted for good, so a merge cannot bring them back. */
+  const withoutPurged = useCallback((cloud: LedgerData): LedgerData => {
+    const { tx, ev } = purgedRef.current;
+    if (tx.length === 0 && ev.length === 0) return cloud;
+    const txSet = new Set(tx);
+    const evSet = new Set(ev);
+    return {
+      ...cloud,
+      transactions: cloud.transactions.filter((t) => !txSet.has(t.id)),
+      events: cloud.events.filter((e) => !evSet.has(e.id)),
+    };
+  }, []);
 
   const setLastToast = useCallback((msg: string | null) => {
     setLastToastState(msg);
@@ -255,7 +277,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         if (json.ok && json.data) {
-          const { merged, newlySyncedTxs } = mergeLedgerData(dataRef.current, json.data);
+          const { merged, newlySyncedTxs } = mergeLedgerData(dataRef.current, withoutPurged(json.data));
           const mergedJson = JSON.stringify(merged);
           const currentJson = JSON.stringify(dataRef.current);
           if (mergedJson !== currentJson) {
@@ -266,7 +288,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           if (pendingPushRef.current) {
             // An earlier upload never got confirmed, so the cloud copy is behind this phone.
             // `merged` already holds everything the cloud had plus the local edits; make it the cloud copy.
+            const purgedAtPush = purgedRef.current;
             const ok = await pushStateToCloudSilent(merged, true);
+            if (ok && purgedRef.current === purgedAtPush) savePurged({ tx: [], ev: [] });
             if (!silent) {
               setLastToast(
                 ok ? '☁️ 已把本機修改補傳到 Cloudflare D1' : '⚠️ 有修改還沒上傳到雲端，連上後會自動補傳',
@@ -295,7 +319,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [pushStateToCloudSilent, setLastToast],
+    [pushStateToCloudSilent, savePurged, setLastToast, withoutPurged],
   );
 
   useEffect(() => {
@@ -319,11 +343,20 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     (async () => {
       try {
-        const [savedData, savedMeta, savedPending] = await Promise.all([
+        const [savedData, savedMeta, savedPending, savedPurged] = await Promise.all([
           AsyncStorage.getItem(STORAGE_KEY),
           AsyncStorage.getItem(META_KEY),
           AsyncStorage.getItem(PENDING_PUSH_KEY),
+          AsyncStorage.getItem(PURGED_KEY),
         ]);
+        if (savedPurged) {
+          try {
+            const parsedPurged = JSON.parse(savedPurged) as { tx?: string[]; ev?: string[] };
+            purgedRef.current = { tx: parsedPurged.tx ?? [], ev: parsedPurged.ev ?? [] };
+          } catch {
+            // Ignore a corrupt tombstone list
+          }
+        }
         // Only a real saved ledger may be pushed back; never the in-memory starter ledger.
         if (savedData && (savedPending === '1' || savedPending === null)) {
           markPendingPush(true);
@@ -388,17 +421,41 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(clone)).catch(() => undefined);
       const shouldSync =
         typeof syncCloud === 'boolean' ? syncCloud : syncCloud.syncCloud !== false;
-      // Default to replaceCloud = true on local mutations so user edits/deletions/settings changes
-      // (including setting parameters to 0) are always authoritative in Cloudflare D1.
+      // Default to a merge upload: the Worker keeps whatever the shortcuts recorded in the cloud
+      // that this phone has not pulled yet. Local edits, deletions (deletedAt), settings, payees,
+      // subscriptions and debts still win, because mergeLedgerData treats the phone as authoritative.
+      // A full replace would silently wipe those not-yet-synced shortcut entries.
       const shouldReplace =
         typeof syncCloud === 'object' && syncCloud.replaceCloud !== undefined
           ? Boolean(syncCloud.replaceCloud)
-          : true;
+          : false;
       if (shouldSync) {
         pushStateToCloudSilent(clone, shouldReplace);
       }
     },
     [pushStateToCloudSilent],
+  );
+
+  /**
+   * For deletions the cloud must forget (永久刪除、清空回收桶、刪收件匣): remember the ids, save
+   * locally, then pull + merge + full upload. The upload then contains everything the cloud had
+   * (minus these ids) plus this phone's changes, so no shortcut entry is lost on the way.
+   */
+  const purgeAndSync = useCallback(
+    (before: LedgerData, after: LedgerData) => {
+      const keptTx = new Set(after.transactions.map((t) => t.id));
+      const keptEv = new Set(after.events.map((e) => e.id));
+      const goneTx = before.transactions.filter((t) => !keptTx.has(t.id)).map((t) => t.id);
+      const goneEv = before.events.filter((e) => !keptEv.has(e.id)).map((e) => e.id);
+      savePurged({
+        tx: Array.from(new Set([...purgedRef.current.tx, ...goneTx])),
+        ev: Array.from(new Set([...purgedRef.current.ev, ...goneEv])),
+      });
+      persist(after, { syncCloud: false });
+      markPendingPush(true);
+      pullAndMergeFromCloud(true).catch(() => undefined);
+    },
+    [markPendingPush, persist, pullAndMergeFromCloud, savePurged],
   );
 
   const triggerHaptic = useCallback((type: 'success' | 'warning' | 'light' = 'light') => {
@@ -456,6 +513,13 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         occurredAt: now,
         now,
       });
+      // 轉帳／跨行手續費 is always taken from the bank account, even when entered with the cash button.
+      if (tx.accountId === 'cash' && /手續費/.test(`${category} ${merchant ?? ''}`)) {
+        tx.accountId = 'bank';
+        tx.method = 'other';
+        tx.frontendSlot = null;
+        tx.isLocked = true;
+      }
       ledger.upsert(tx);
       persist(ledger.data);
       setLastUndoableId(tx.id);
@@ -565,7 +629,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
       const removed = ledger.remove(id, now);
-      persist(ledger.data, { replaceCloud: true });
+      persist(ledger.data);
       if (lastUndoableId === id) setLastUndoableId(null);
       if (removed) {
         setLastToast(`🗑️ 已撤銷「${removed.merchant ?? removed.category ?? '交易'} $${removed.amount}」（保留於 7 天回收桶）`);
@@ -579,7 +643,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     (id: string) => {
       const ledger = new MemoryLedger(data);
       const restored = ledger.restore(id);
-      persist(ledger.data, { replaceCloud: true });
+      persist(ledger.data);
       if (restored) {
         setLastToast(`♻️ 已從回收桶還原「${restored.merchant ?? restored.category ?? '交易'} $${restored.amount}」`);
       }
@@ -594,11 +658,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const removed = ledger.hardDelete(id);
       if (!removed) return;
       if (lastUndoableId === id) setLastUndoableId(null);
-      persist(ledger.data, { replaceCloud: true });
+      purgeAndSync(data, ledger.data);
       setLastToast(`🗑️ 已永久刪除「${removed.merchant ?? removed.category ?? '交易'} $${removed.amount}」`);
       triggerHaptic('warning');
     },
-    [data, lastUndoableId, persist, setLastToast, triggerHaptic],
+    [data, lastUndoableId, persist, purgeAndSync, setLastToast, triggerHaptic],
   );
 
   const emptyTrash = useCallback(() => {
@@ -608,10 +672,10 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     if (lastUndoableId && !ledger.data.transactions.some((t) => t.id === lastUndoableId)) {
       setLastUndoableId(null);
     }
-    persist(ledger.data, { replaceCloud: true });
+    purgeAndSync(data, ledger.data);
     setLastToast(`🗑️ 已一鍵清空回收桶（永久刪除 ${count} 筆紀錄）`);
     triggerHaptic('warning');
-  }, [data, lastUndoableId, persist, setLastToast, triggerHaptic]);
+  }, [data, lastUndoableId, persist, purgeAndSync, setLastToast, triggerHaptic]);
 
   const runScold = useCallback(
     (item: string, price: number, mode: ScoldMode): ScoldResult => {
@@ -683,7 +747,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         autoPost,
         lastChargedMonth: initialLastChargedMonth,
       };
-      persist({ ...data, subscriptions: [...data.subscriptions, sub] }, { replaceCloud: true });
+      persist({ ...data, subscriptions: [...data.subscriptions, sub] });
       setLastToast(`👻 已新增固定扣款預留：每月 ${sub.billingDay} 號 ${sub.name} $${sub.amount}`);
       triggerHaptic('success');
     },
@@ -697,7 +761,6 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           ...data,
           subscriptions: data.subscriptions.map((s) => (s.id === id ? { ...s, isActive: !s.isActive } : s)),
         },
-        { replaceCloud: true },
       );
       triggerHaptic('light');
     },
@@ -711,7 +774,6 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           ...data,
           subscriptions: data.subscriptions.filter((s) => s.id !== id),
         },
-        { replaceCloud: true },
       );
       setLastToast('🗑️ 已刪除固定扣款預留');
       triggerHaptic('warning');
@@ -734,7 +796,6 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           ...data,
           payees: [...data.payees.filter((p) => p.accountSuffix !== payee.accountSuffix), payee],
         },
-        { replaceCloud: true },
       );
       setLastToast(`👤 已記住常用轉帳對象：${payee.displayName} (****${payee.accountSuffix})`);
       triggerHaptic('success');
@@ -744,7 +805,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
   const deletePayee = useCallback(
     (id: string) => {
-      persist({ ...data, payees: data.payees.filter((p) => p.id !== id) }, { replaceCloud: true });
+      persist({ ...data, payees: data.payees.filter((p) => p.id !== id) });
       triggerHaptic('warning');
     },
     [data, persist, triggerHaptic],
@@ -852,7 +913,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     (debtId: string) => {
       const ledger = new MemoryLedger(data);
       if (ledger.deleteDebt(debtId)) {
-        persist(ledger.data, { replaceCloud: true });
+        persist(ledger.data);
         setLastToast('🗑️ 已刪除該筆欠款紀錄');
         triggerHaptic('warning');
       }
@@ -883,7 +944,28 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   }, [pullAndMergeFromCloud, triggerHaptic]);
 
   const pushToCloud = useCallback(async () => {
-    const ok = await pushStateToCloudSilent(dataRef.current, true);
+    // Merge in what the cloud has first, so a backup never wipes shortcut entries the phone hasn't pulled.
+    let payload = dataRef.current;
+    try {
+      const baseUrl = metaRef.current.workerUrl.replace(/\/+$/, '');
+      const res = await fetchWithTimeout(`${baseUrl}/api/state`, {
+        headers: metaRef.current.ingestToken ? { 'X-Ingest-Token': metaRef.current.ingestToken } : {},
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as { ok?: boolean; data?: LedgerData };
+      if (!json.ok || !json.data) throw new Error('bad state');
+      payload = mergeLedgerData(dataRef.current, withoutPurged(json.data)).merged;
+      dataRef.current = payload;
+      setData(payload);
+      AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload)).catch(() => undefined);
+    } catch {
+      setLastToast('⚠️ 讀不到雲端帳本，為了不蓋掉捷徑記的帳，這次先不備份');
+      triggerHaptic('warning');
+      return;
+    }
+    const purgedAtPush = purgedRef.current;
+    const ok = await pushStateToCloudSilent(payload, true);
+    if (ok && purgedRef.current === purgedAtPush) savePurged({ tx: [], ev: [] });
     if (ok) {
       setLastToast('☁️ 已將本機帳本備份至 Cloudflare D1');
       triggerHaptic('success');
@@ -891,15 +973,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast('⚠️ 備份到雲端失敗，連上後會自動補傳');
       triggerHaptic('warning');
     }
-  }, [pushStateToCloudSilent, setLastToast, triggerHaptic]);
+  }, [pushStateToCloudSilent, savePurged, setLastToast, triggerHaptic, withoutPurged]);
 
   const resetDemoData = useCallback(() => {
     const fresh = createInitialDemoLedger();
+    savePurged({ tx: [], ev: [] });
     persist(fresh, { replaceCloud: true });
     setLastUndoableId(null);
     setLastToast('🧹 已將所有帳目與設定歸零');
     triggerHaptic('warning');
-  }, [persist, setLastToast, triggerHaptic]);
+  }, [persist, savePurged, setLastToast, triggerHaptic]);
 
   const deleteInboxEvent = useCallback(
     (eventId: string) => {
@@ -907,11 +990,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         ...data,
         events: data.events.filter((e) => e.id !== eventId),
       };
-      persist(next, { replaceCloud: true });
+      purgeAndSync(data, next);
       setLastToast('🗑️ 已從收件匣移除該筆紀錄');
       triggerHaptic('light');
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [data, persist, purgeAndSync, setLastToast, triggerHaptic],
   );
 
   const resolveInboxEvent = useCallback(

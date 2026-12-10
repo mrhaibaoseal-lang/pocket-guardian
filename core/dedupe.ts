@@ -34,7 +34,14 @@ export interface RecentEvent {
 export type IngestDecision =
   | { action: 'discard'; reason: string }
   | { action: 'duplicate'; reason: string; transactionId: string | null }
-  | { action: 'merge'; reason: string; transactionId: string; patch: Partial<Transaction> }
+  | {
+      action: 'merge';
+      reason: string;
+      transactionId: string;
+      patch: Partial<Transaction>;
+      /** Bank-side total minus transfer principal: a fee to book separately (transfers only). */
+      fee?: number;
+    }
   | { action: 'create'; reason: string; transaction: Transaction };
 
 export interface DecideInput {
@@ -127,6 +134,48 @@ function closest(event: IncomingEvent, list: Transaction[]): Transaction | null 
   return best;
 }
 
+/** Interbank transfer fees 玉山 adds on top of the principal in its account-change notification. */
+const TYPICAL_TRANSFER_FEES = [10, 15];
+
+/**
+ * Two records of a transfer that both carry an exact bank timestamp but at different
+ * seconds are two different transfers, however alike they look.
+ */
+function differentAbsoluteTimes(t: Transaction, p: ParsedEvent): boolean {
+  return (
+    t.timeSource === 'absolute' &&
+    p.timeSource === 'absolute' &&
+    Math.abs(Date.parse(t.occurredAt) - Date.parse(p.occurredAt)) > 1000
+  );
+}
+
+/**
+ * Fee already booked for a transfer (its fee transaction is keyed `fee:<transferId>`).
+ */
+function linkedFee(t: Transaction, candidates: Transaction[]): number {
+  const f = candidates.find((c) => !c.deletedAt && c.idempotencyKey === `fee:${t.id}`);
+  return f ? f.amount : 0;
+}
+
+/**
+ * Bank notification amounts include the transfer fee; screenshots show principal and fee
+ * apart. Returns the fee that explains the gap (0 when the amounts are equal), or null
+ * when the two cannot be the same transfer.
+ */
+function transferFeeGap(t: Transaction, p: ParsedEvent, candidates: Transaction[]): number | null {
+  if (!p.amount) return null;
+  if (t.amount === p.amount) return 0;
+  if (p.kind !== 'transfer_out') return null;
+  const bankSide = p.source === 'transfer_page' ? t : null;
+  const bankTotal = bankSide ? t.amount : p.amount;
+  const principal = bankSide ? p.amount : t.amount;
+  const gap = bankTotal - principal;
+  if (gap <= 0) return null;
+  const knownFee = bankSide ? p.fee ?? 0 : linkedFee(t, candidates);
+  if (knownFee > 0) return knownFee === gap ? gap : null;
+  return TYPICAL_TRANSFER_FEES.includes(gap) ? gap : null;
+}
+
 function earlier(a: string, b: string): string {
   return Date.parse(a) <= Date.parse(b) ? a : b;
 }
@@ -171,8 +220,9 @@ export function decideIngest(input: DecideInput): IngestDecision {
         !t.deletedAt &&
         t.type === expectedType &&
         t.method === 'bank_transfer' &&
-        t.amount === p.amount &&
+        transferFeeGap(t, p, candidates) !== null &&
         minutesBetween(t.occurredAt, p.occurredAt) <= 3 &&
+        !differentAbsoluteTimes(t, p) &&
         (t.isLocked || t.bankSlot === incomingBankSlot) &&
         (!p.payeeSuffix || !t.merchant || t.merchant.includes(p.payeeSuffix)),
     );
@@ -255,6 +305,28 @@ export function decideIngest(input: DecideInput): IngestDecision {
   const key = idempotencyKeyFor(p);
 
   if (p.kind === 'transfer_in') {
+    const manualIncome = candidates.find(
+      (t) =>
+        !t.deletedAt &&
+        t.type === 'income' &&
+        t.accountId === 'bank' &&
+        t.bankSlot === null &&
+        t.amount === p.amount &&
+        minutesBetween(t.occurredAt, p.occurredAt) <= PAIR_WINDOW_MIN,
+    );
+    if (manualIncome) {
+      const meta: MergedMetadata = { ...(manualIncome.mergedMetadata ?? {}), bankEvent: snapshotOf(event) };
+      const patch: Partial<Transaction> = {
+        isLocked: true,
+        bankSlot: p.source === 'transfer_page' ? 'transfer_page' : 'efingo_push',
+        mergedMetadata: meta,
+      };
+      if (p.timeSource === 'absolute') {
+        patch.occurredAt = p.occurredAt;
+        patch.timeSource = 'absolute';
+      }
+      return { action: 'merge', reason: '與手動記的收入合併為同一筆', transactionId: manualIncome.id, patch };
+    }
     const inLabel =
       p.merchant ??
       (payee ? `轉入：${payee.displayName}` : p.payeeSuffix ? `轉入 (****${p.payeeSuffix})` : '轉帳收入');
@@ -279,9 +351,15 @@ export function decideIngest(input: DecideInput): IngestDecision {
     };
   }
 
-  // transfer_out
-  const transferMatches = inWindow.filter(
+  // transfer_out (amounts may differ by the fee: bank notifications include it, screenshots don't)
+  const transferMatches = candidates.filter(
     (t) =>
+      !t.deletedAt &&
+      !t.isLocked &&
+      t.type === 'expense' &&
+      transferFeeGap(t, p, candidates) !== null &&
+      minutesBetween(t.occurredAt, p.occurredAt) <= PAIR_WINDOW_MIN &&
+      !differentAbsoluteTimes(t, p) &&
       t.method === 'bank_transfer' &&
       ((t.frontendSlot === 'manual' && t.bankSlot === null) ||
         (t.bankSlot !== null && t.bankSlot !== (p.source === 'transfer_page' ? 'transfer_page' : 'efingo_push'))),
@@ -314,7 +392,17 @@ export function decideIngest(input: DecideInput): IngestDecision {
     } else if (!target.merchant) {
       patch.merchant = label;
     }
-    return { action: 'merge', reason: '與已記錄的轉帳合併為同一筆', transactionId: target.id, patch };
+    const fee = transferFeeGap(target, p, candidates) ?? 0;
+    // Keep the principal on the transfer; the gap becomes its own fee transaction.
+    if (fee > 0 && p.source === 'transfer_page') patch.amount = p.amount;
+    const hasFee = linkedFee(target, candidates) > 0;
+    return {
+      action: 'merge',
+      reason: '與已記錄的轉帳合併為同一筆',
+      transactionId: target.id,
+      patch,
+      ...(fee > 0 && !hasFee ? { fee } : {}),
+    };
   }
 
   const tx = blankTx(newTransactionId, now);
