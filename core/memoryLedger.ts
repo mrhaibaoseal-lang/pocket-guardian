@@ -399,7 +399,8 @@ export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
       txById.set(ct.id, {
         ...ct,
         ...existing,
-        deletedAt: existing.deletedAt ?? ct.deletedAt,
+        // Local decides deletion both ways, so restoring from the trash reaches the cloud too.
+        deletedAt: existing.deletedAt,
         isLocked: existing.isLocked || ct.isLocked,
         isAdvance: existing.isAdvance,
         mergedMetadata: existing.mergedMetadata ?? ct.mergedMetadata,
@@ -629,19 +630,22 @@ export class MemoryLedger {
     }
 
     // 轉帳手續費: book the fee shown on the transfer screen as its own expense (once per transfer).
+    // A bank notification's amount includes the fee; when it pairs with a screenshot the gap is the fee.
     let feeNote = '';
+    const feeAmount =
+      (parsed.fee && parsed.fee > 0 ? parsed.fee : 0) ||
+      (decision.action === 'merge' && decision.fee && decision.fee > 0 ? decision.fee : 0);
     if (
       tx &&
       (decision.action === 'create' || decision.action === 'merge') &&
       parsed.kind === 'transfer_out' &&
-      parsed.fee &&
-      parsed.fee > 0
+      feeAmount > 0
     ) {
       const feeKey = transferFeeKey(tx.id);
       const hasFee = this.data.transactions.some((t) => !t.deletedAt && t.idempotencyKey === feeKey);
       if (!hasFee) {
-        this.data.transactions.push(createTransferFee(uuid(), tx, parsed.fee, now));
-        feeNote = `（含手續費 $${parsed.fee}）`;
+        this.data.transactions.push(createTransferFee(uuid(), tx, feeAmount, now));
+        feeNote = `（含手續費 $${feeAmount}）`;
       }
     }
 

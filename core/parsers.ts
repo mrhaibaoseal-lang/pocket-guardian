@@ -873,6 +873,65 @@ export function parseAiStructuredText(
   }
   return null;
 }
+/**
+ * 玉山「台幣帳戶金額異動」通知（存／提）。這種通知的頁尾常有「行動銀行驗證碼」廣告字樣，
+ * 必須在驗證碼判斷之前處理，否則整則會被當成驗證碼丟掉。
+ * - 存：一律記成轉入收入（ATM／現金存款除外）。
+ * - 提：只有摘要看得出是轉帳時才記成轉出；刷卡由「簽帳金融卡消費」通知負責，避免重複記帳。
+ * 通知的金額是銀行實際扣款，跨行轉帳時已含手續費。
+ */
+export const ACCOUNT_CHANGE_REASON = '玉山帳戶異動通知';
+const ACCOUNT_CHANGE_HEAD =
+  /(?:帳戶)?金額異動[^\n\d]{0,6}?(存|提)\s*(?:新?[台臺]幣|NT\$?|TWD)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?\s*元/;
+const ACCOUNT_CHANGE_TRANSFER_MEMO = /(轉帳|匯款|轉出|轉入|跨行|非約|約定|網銀|行動銀行|ATM轉)/;
+const ACCOUNT_CHANGE_CASH_MEMO = /(現金|無卡|存款機|ATM存|ATM提|提款)/;
+
+/** True for a 玉山「台幣帳戶金額異動」notification, whatever it turns out to be. */
+export function looksLikeAccountChange(text: string): boolean {
+  return ACCOUNT_CHANGE_HEAD.test(text) || (/金額異動/.test(text) && /存提\s*[:：]\s*(存|提)/.test(text));
+}
+
+export function parseAccountChange(p: ParsedEvent, text: string): ParsedEvent | null {
+  const head = text.match(ACCOUNT_CHANGE_HEAD);
+  const dirField = text.match(/存提\s*[:：]\s*(存|提)/);
+  const amtField = text.match(/(?:^|\n)\s*金額\s*[:：]\s*(?:新?[台臺]幣|NT\$?|TWD)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?/);
+  if (!head && !(dirField && amtField && /金額異動/.test(text))) return null;
+  const dir = head?.[1] ?? dirField?.[1];
+  const amount = toNumber(head?.[2] ?? amtField?.[1] ?? null);
+  if (!dir || !amount) return null;
+
+  const timeStr = text.match(/交易時間\s*[:：]\s*([^\n]+)/)?.[1] ?? '';
+  const iso = timeStr ? taipeiLocalToIso(timeStr, p.occurredAt) : null;
+  const memo = text.match(/摘要\s*[:：]\s*([^\n]+)/)?.[1]?.trim() ?? null;
+  const res: ParsedEvent = {
+    ...p,
+    source: 'efingo',
+    amount,
+    occurredAt: iso ?? p.occurredAt,
+    timeSource: iso ? 'absolute' : 'notification_received',
+    confidence: 'high',
+    evidence: head?.[0] ?? `${dirField?.[0]} ${amtField?.[0]}`,
+    reason: ACCOUNT_CHANGE_REASON,
+  };
+  if (memo && ACCOUNT_CHANGE_CASH_MEMO.test(memo)) {
+    return { ...res, kind: 'ignored', amount: null, reason: `帳戶異動（${memo}），存提款請用 App 的 ATM 記錄` };
+  }
+  if (dir === '存') {
+    return { ...res, kind: 'transfer_in', merchant: memo ? `轉入（${memo}）` : null };
+  }
+  if (memo && ACCOUNT_CHANGE_TRANSFER_MEMO.test(memo)) {
+    return { ...res, kind: 'transfer_out', merchant: null };
+  }
+  return {
+    ...res,
+    kind: 'ignored',
+    amount: null,
+    reason: memo
+      ? `帳戶支出異動（${memo}），刷卡由消費通知記帳，已略過避免重複`
+      : '帳戶支出異動但看不出是轉帳還是刷卡，已略過避免重複',
+  };
+}
+
 export function parseEvent(
   source: EventSource,
   rawInput: RawInput,
@@ -896,6 +955,11 @@ export function parseEvent(
         confidence: 'low',
         reason: '未收到文字內容',
       };
+    }
+
+    if (text) {
+      const accountChange = parseAccountChange(p, text);
+      if (accountChange) return accountChange;
     }
 
     if (text && looksLikeOtp(text)) {

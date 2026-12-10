@@ -14,6 +14,7 @@ import {
   clampedDate,
   emptyLedger,
   guessSource,
+  looksLikeAccountChange,
   MemoryLedger,
   mergeLedgerData,
   normalizeRawInput,
@@ -231,6 +232,11 @@ async function enhanceWithWorkersAiIfNeeded(
 
   const guessed = sourceHint ?? guessSource(text) ?? (norm.amount || norm.merchant ? 'wallet' : 'efingo');
   const prelim = parseEvent(guessed, norm, now, ownSuffix);
+
+  // 玉山帳戶異動通知 is fully structured (存提／金額／交易時間／摘要): never let the AI re-guess it.
+  if (!hasImage && looksLikeAccountChange(text)) {
+    return rawInput;
+  }
 
   // If deterministic rules already succeeded with high confidence and no ambiguous passbook badge, skip AI latency
   if (
