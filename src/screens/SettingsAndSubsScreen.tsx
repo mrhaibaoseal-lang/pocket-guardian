@@ -5,6 +5,7 @@ import { CellBox, FormRow } from '../components/ui/FormRow';
 import { IconTile } from '../components/ui/Icon';
 import { Button, LargeTitle, Row, Section } from '../components/ui/List';
 import { PushedPage } from '../components/ui/PushedPage';
+import { BUILD_INFO } from '../buildInfo';
 import { useLedger } from '../store/useLedger';
 import { type, usePalette, useThemedStyles, type Palette } from '../theme';
 
@@ -394,6 +395,16 @@ export function SettingsAndSubsScreen({
             destructive
             trailing={<SafeConfirmButton label="清空" confirmLabel="確定清空" onConfirm={resetDemoData} compact />}
           />
+        </Section>
+
+        <Section
+          footer={
+            BUILD_INFO.builtAt
+              ? `打包時間 ${BUILD_INFO.builtAt}${BUILD_INFO.commit ? `・${BUILD_INFO.commit}` : ''}`
+              : undefined
+          }
+        >
+          <Row title="版本" value={`${BUILD_INFO.version}（${BUILD_INFO.build}）`} />
         </Section>
       </ScrollView>
 
