@@ -12,6 +12,15 @@
 
 ---
 
+## 2026-12-11：每次打包自動遞增版本號（同 PR #3）
+
+- `.github/workflows/build-sidestore-ipa.yml` 新增「Stamp version and build number」步驟：版本＝app.json 的「主.次」＋`github.run_number`（例如 3.3.62），build 號＝run number；同時寫進 app.json（主程式）、小工具 Info.plist、Xcode MARKETING_VERSION／CURRENT_PROJECT_VERSION，以及 `src/buildInfo.ts`（打包時間、commit）。Feather 讀 IPA 版本號，所以每次打包都會跳號。
+- 設定頁最下面新增「版本」列，顯示版本、build 號、打包時間與 commit。本機開發顯示 dev。
+- 依打包加速標準補上 concurrency、paths-ignore（只改 .md 不打包）、Homebrew env、timeout 45 分鐘。
+- **尚未經 CI 驗證**，合併後看 Actions 是否成功、Feather 是否顯示新版本號。
+
+---
+
 ## 2026-12-11：漏帳修正 — ✅ PR #2 已合併（a24fff6）、✅ Worker 已部署、IPA 打包中
 
 - **Worker 線上版本**：`2600a816-b3f6-44b6-a35f-272b95862d8d`（2026-12-11 部署；可回滾版本 `45a46823-f749-4382-b357-6e13c145669e`）。
