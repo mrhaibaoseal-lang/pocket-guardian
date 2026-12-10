@@ -4,7 +4,7 @@
 > **最後更新 Agent**：Claude Code（Opus 5.5）— 漏帳修正（分支 claude/project-thread-ltent1，待合併＋Worker 部署）
 > **專案路徑**：`C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger`
 > **Git 分支與最新狀態**：`main`（已同步寫入主工作區並推送 `origin/main` 觸發 IPA 打包）
-> **Cloudflare Worker 線上版本**：`https://pocket-guardian-api.mr-haibaoseal.workers.dev` (Version ID: `4cffd974-ab18-43bf-b6b4-09933f8f1385`，2026-11-22 部署，含 `4c0fdd1` 校正修正與 `e7c72a9` 手續費；前版可 Rollback ID: `e1c0f72e-03fd-498e-af07-849dab5ef446`)
+> **Cloudflare Worker 線上版本**：`2600a816-b3f6-44b6-a35f-272b95862d8d`（2026-12-11，含漏帳修正）。更早：`https://pocket-guardian-api.mr-haibaoseal.workers.dev` (Version ID: `4cffd974-ab18-43bf-b6b4-09933f8f1385`，2026-11-22 部署，含 `4c0fdd1` 校正修正與 `e7c72a9` 手續費；前版可 Rollback ID: `e1c0f72e-03fd-498e-af07-849dab5ef446`)
 > **最新無簽名 IPA 位置（v3.3.0+ 底部字卡上下滑動跟手關閉修復 ＋ 固定扣款預留刪除不復活／防當月回溯扣款版，GitHub Actions Run ID: 41202906351，11.10 MB）**：
 > - `C:\Users\mrhai\Downloads\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger\PocketGuardian-SideStore.ipa`
@@ -12,7 +12,21 @@
 
 ---
 
-## 2026-12-11：漏帳修正（分支 `claude/project-thread-ltent1`）— 待合併、待 `wrangler deploy`、待 IPA
+## 2026-12-11：每次打包自動遞增版本號（同 PR #3）
+
+- `.github/workflows/build-sidestore-ipa.yml` 新增「Stamp version and build number」步驟：版本＝app.json 的「主.次」＋`github.run_number`（例如 3.3.62），build 號＝run number；同時寫進 app.json（主程式）、小工具 Info.plist、Xcode MARKETING_VERSION／CURRENT_PROJECT_VERSION，以及 `src/buildInfo.ts`（打包時間、commit）。Feather 讀 IPA 版本號，所以每次打包都會跳號。
+- 設定頁最下面新增「版本」列，顯示版本、build 號、打包時間與 commit。本機開發顯示 dev。
+- 依打包加速標準補上 concurrency、paths-ignore（只改 .md 不打包）、Homebrew env、timeout 45 分鐘。
+- **尚未經 CI 驗證**，合併後看 Actions 是否成功、Feather 是否顯示新版本號。
+
+---
+
+## 2026-12-11：漏帳修正 — ✅ PR #2 已合併（a24fff6）、✅ Worker 已部署、IPA 打包中
+
+- **Worker 線上版本**：`2600a816-b3f6-44b6-a35f-272b95862d8d`（2026-12-11 部署；可回滾版本 `45a46823-f749-4382-b357-6e13c145669e`）。
+- **D1 帳本已修正**（使用者同意）：銀行 7,851、現金 307，和使用者的實際餘額一致。軟刪除 15 筆（11/1 之後 10 筆銀行校正、3 筆 662 元 Claude、2 筆記在現金的手續費），新增 15 筆（7 筆漏記轉帳／轉入、還原 50 元車費、3 筆 639 元 Claude、2 筆銀行手續費、現金 −20 校正、銀行 −80 小額差異校正）。11/3 的 985 元沒有補記，它就是當天的 ATM 存款 1,000。備份在使用者電腦 `Documents\ImbrokeAF-backup\2026-12-11\`，腳本是 `tools/reconcile/fix-ledger-2026-12-11.mjs`。
+- **下一步**：使用者在 Feather 更新新版 IPA，確認銀行顯示 7,851。新版裝好前不要在舊版 App 改帳（舊版會整本覆蓋雲端）。過一兩天再拿銀行餘額對一次，順便確認 iOS 捷徑有轉送「帳戶金額異動」通知。
+
 
 - **對帳結果**（玉山 11/1–12/9 vs D1）：105 筆對上 71 筆。11/9 的「連加*北 20×2」和「國世銀 1010×2」都是真實交易，App 也都有記到，沒有被去重吃掉。真正漏記的是沒截圖的轉帳／轉入（11/3 +985、11/21 −359 −450、11/23 −1094 +540、11/30 −1215 +2000、12/5 −237）。對照表：`/mnt/project-files/reconcile/對帳結果-2026-11-01_12-09.md`（專案共用資料夾）。
 - **根因 1**：玉山「台幣帳戶金額異動～存／提台幣N元」通知的頁尾有「行動銀行驗證碼」廣告字樣，`looksLikeOtp` 把整則當成驗證碼丟掉（收訊紀錄 11/17 300 元那筆可以看到）。
