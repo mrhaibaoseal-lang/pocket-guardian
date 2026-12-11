@@ -91,10 +91,8 @@ export function SettingsAndSubsScreen({
     data.settings.ownAccountSuffix,
   ]);
 
-  const [workerUrlStr, setWorkerUrlStr] = useState(meta.workerUrl);
-  const [tokenStr, setTokenStr] = useState(meta.ingestToken);
-  const [aiUrlStr, setAiUrlStr] = useState(meta.assistantUrl);
-  const [aiTokenStr, setAiTokenStr] = useState(meta.assistantToken);
+  // 輸入框直接顯示並寫回 meta（不另存一份啟動時的拷貝）。設定頁在 App 啟動時就建好，
+  // 那時存檔還沒讀完；用拷貝的話，讀完後輸入框會一直停在空白或預設值。
 
   const refreshedMs = Date.parse(meta.sidestoreRefreshedAt) || Date.now();
   const sidestoreDaysLeft = Math.max(0, 7 - Math.floor((Date.now() - refreshedMs) / 86400000));
@@ -291,22 +289,16 @@ export function SettingsAndSubsScreen({
               <CellBox>
                 <Text style={s.fieldLabel}>網址</Text>
                 <FieldInline
-                  value={workerUrlStr}
-                  onChangeText={(v) => {
-                    setWorkerUrlStr(v);
-                    updateMeta({ workerUrl: v });
-                  }}
+                  value={meta.workerUrl}
+                  onChangeText={(v) => updateMeta({ workerUrl: v })}
                   placeholder="https://your-worker.workers.dev"
                 />
               </CellBox>
               <CellBox>
                 <Text style={s.fieldLabel}>X-Ingest-Token</Text>
                 <FieldInline
-                  value={tokenStr}
-                  onChangeText={(v) => {
-                    setTokenStr(v);
-                    updateMeta({ ingestToken: v });
-                  }}
+                  value={meta.ingestToken}
+                  onChangeText={(v) => updateMeta({ ingestToken: v })}
                   placeholder="選填"
                 />
               </CellBox>
@@ -318,22 +310,16 @@ export function SettingsAndSubsScreen({
               <CellBox>
                 <Text style={s.fieldLabel}>助理網址</Text>
                 <FieldInline
-                  value={aiUrlStr}
-                  onChangeText={(v) => {
-                    setAiUrlStr(v);
-                    updateMeta({ assistantUrl: v.trim() });
-                  }}
+                  value={meta.assistantUrl}
+                  onChangeText={(v) => updateMeta({ assistantUrl: v.trim() })}
                   placeholder="https://imbroke-assistant.xxx.workers.dev"
                 />
               </CellBox>
               <CellBox>
                 <Text style={s.fieldLabel}>App 密語</Text>
                 <FieldInline
-                  value={aiTokenStr}
-                  onChangeText={(v) => {
-                    setAiTokenStr(v);
-                    updateMeta({ assistantToken: v.trim() });
-                  }}
+                  value={meta.assistantToken}
+                  onChangeText={(v) => updateMeta({ assistantToken: v.trim() })}
                   placeholder="APP_TOKEN"
                 />
               </CellBox>

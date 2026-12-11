@@ -47,6 +47,8 @@ const PENDING_PUSH_KEY = 'POCKET_GUARDIAN_PENDING_PUSH_V1';
 // Ids removed for good on this phone (永久刪除／清空回收桶／刪收件匣) that the cloud may still hold.
 // Cloud copies of these are dropped when merging, until a full upload confirms the cloud no longer has them.
 const PURGED_KEY = 'POCKET_GUARDIAN_PURGED_IDS_V1';
+// ImbrokeAF 助理 Worker 的網址（不是密語），重裝後只要再填 App 密語。
+const DEFAULT_ASSISTANT_URL = 'https://imbroke-assistant.mr-haibaoseal.workers.dev';
 const CLOUD_TIMEOUT_MS = 15000;
 const PUSH_FAIL_NOTICE_AFTER = 3;
 
@@ -165,7 +167,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [meta, setMeta] = useState<AppMeta>({
     workerUrl: 'https://pocket-guardian-api.mr-haibaoseal.workers.dev',
     ingestToken: '',
-    assistantUrl: '',
+    assistantUrl: DEFAULT_ASSISTANT_URL,
     assistantToken: '',
     sidestoreRefreshedAt: new Date().toISOString(),
   });
@@ -378,6 +380,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           const parsedMeta = JSON.parse(savedMeta) as Partial<AppMeta>;
           setMeta((prev) => {
             const nextMeta = { ...prev, ...parsedMeta };
+            // 以前存過空的網址時，仍用預設網址。
+            if (!nextMeta.assistantUrl) nextMeta.assistantUrl = DEFAULT_ASSISTANT_URL;
             metaRef.current = nextMeta;
             return nextMeta;
           });
