@@ -1,0 +1,13 @@
+name = "imbroke-assistant"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# 與帳本 Worker 同一個 D1。本 Worker 只對 ledger_snapshot 下 SELECT，從不寫入。
+[[d1_databases]]
+binding = "DB"
+database_name = "pocket-guardian-db"
+database_id = "04989ce0-5883-406d-a306-91549540eb8f"
+
+# 密語（不要寫在這裡）：
+#   npx wrangler secret put AI_TOKEN
+# 絕對不要設定帳本 Worker 的 INGEST_TOKEN 給這個 Worker。
