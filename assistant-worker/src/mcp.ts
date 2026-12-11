@@ -1,7 +1,9 @@
 /** 最小的 MCP（Streamable HTTP、無狀態 JSON-RPC）實作，不需要任何套件。 */
 import { proposeAll } from './inbox';
 import type { InboxStore, ProposalInput } from './inbox';
+import { parseBankNotice } from './bankNotice';
 import { reconcile } from './reconcile';
+import type { BankRow } from './reconcile';
 import { toolMonthReport, toolScold, toolSummary, toolTransactions } from './tools';
 import type { Snapshot } from './tools';
 
@@ -84,10 +86,14 @@ export const TOOLS = [
             additionalProperties: false,
           },
         },
+        notice_text: {
+          type: 'string',
+          description:
+            '玉山「網路銀行每日帳務訊息通知」信件內文（可把多封串在一起，每封只給一次）。會自動解析成逐筆明細；也可以和 bank_rows 一起給。你負責讀信（Gmail），本工具不碰信箱也不保存內文。',
+        },
         from: { type: 'string', description: '比對起日，預設明細最早一天' },
         to: { type: 'string', description: '比對迄日，預設明細最晚一天' },
       },
-      required: ['bank_rows'],
       additionalProperties: false,
     },
     annotations: READ_ONLY,
@@ -193,8 +199,12 @@ export async function handleRpc(msg: Rpc, deps: Deps, now: string) {
           out = { id, cancelled: done, status: done ? 'cancelled' : item.status, note: done ? '已取消' : `目前狀態是 ${item.status}，不能取消` };
         } else if (name === 'imbroke_reconcile') {
           const snap = await deps.loadSnapshot();
+          const parsed = a.notice_text ? parseBankNotice(String(a.notice_text)) : null;
+          const rows: BankRow[] = [...(Array.isArray(a.bank_rows) ? a.bank_rows : []), ...(parsed?.rows ?? [])];
+          if (rows.length === 0) throw new Error(`沒有可比對的銀行明細。${parsed?.warnings.join(' ') ?? '請提供 notice_text 或 bank_rows。'}`);
           out = {
-            ...reconcile(a.bank_rows, snap.data.transactions, { from: a.from, to: a.to }),
+            ...(parsed ? { noticeParse: { parsedRows: parsed.rows.length, expectedByEmail: parsed.expected, warnings: parsed.warnings } } : {}),
+            ...reconcile(rows, snap.data.transactions, { from: a.from, to: a.to }),
             dataFreshness: { cloudUpdatedAt: snap.updatedAt, queriedAt: now },
           };
         } else {

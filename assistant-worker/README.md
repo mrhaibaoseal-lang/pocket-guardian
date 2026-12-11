@@ -19,7 +19,7 @@
 | `imbroke_transactions` | 依日期、分類、帳戶、種類查逐筆 |
 | `imbroke_month_report` | 月報：分類、前 5 大、比上月、小額次數、異常 |
 | `imbroke_scold` | 罵醒我試算；`hourly_wage` 由 Muse 讀打工薪水帳後傳入 |
-| `imbroke_reconcile` | 對帳（唯讀）：銀行明細 vs 帳本，回傳漏記與多記 |
+| `imbroke_reconcile` | 對帳（唯讀）：銀行明細（`notice_text` 直接給每日帳務通知信件內文，或給 `bank_rows`）vs 帳本，回傳漏記與多記 |
 | `imbroke_propose` | 送待確認的帳到 App 收件匣 |
 | `imbroke_inbox_status` / `imbroke_cancel` | 查看／取消還沒確認的待確認帳 |
 
@@ -64,8 +64,10 @@ curl.exe -s -X POST https://imbroke-assistant.<子網域>.workers.dev/mcp `
 **口頭記帳**
 > 我說「剛花 80 買便當」：帳戶、時間、分類由你判斷，我沒提到才用現金、現在。呼叫 imbroke_propose，並告訴我「已送到 App，請按確認」。
 
-**每天對帳（第 3 期，格式確認後再開）**
-> 讀前一天玉山「每日帳務訊息通知」信件，整理成 date／direction（轉出、轉入）／amount／summary，呼叫 imbroke_reconcile。把「銀行有、帳本沒有」列給我看，我說要補的才用 imbroke_propose（source=reconcile）送出。不要保存任何密碼或信件內容。
+**每天對帳（第 3 期）**——讀信由 Muse（或你的 Claude）用 Gmail 連接器負責，助理 Worker 不碰信箱、也不保存信件內文。
+> 每天早上用 Gmail 找前一天寄來的「玉山網路銀行每日帳務訊息通知」（寄件人 service@info.esunbank.com；只有有帳務變動的日子才會寄，沒有信就跳過）。把信件內文原樣傳給 imbroke_reconcile 的 notice_text（一封信只傳一次）。把「銀行有、帳本沒有」列給我看；回報裡若有 noticeParse.warnings 也要告訴我。我說要補的，才用 imbroke_propose（source=reconcile）送出。不要保存任何信件內容。
+
+信件格式（已由使用者的助理確認）：`謹通知 您有 N 筆帳務通知，明細如下：` ＋ 表格 `類別｜通知訊息｜帳號｜日期｜幣別/金額｜備註`；「帳務異動-轉出」含 ATM 提款、繳費、轉帳、消費扣款，「帳務異動-轉入」含存款、收款、薪資；有逐筆明細但只有日期、沒有時間。解析出的筆數和信裡的「您有 N 筆」不符時會警告。補記時間預設該日中午，確認卡上你可以改。
 
 ## 開發
 

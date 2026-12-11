@@ -8,6 +8,7 @@ import { handleRpc, TOOLS } from '../src/mcp';
 import { fingerprintOf, newInboxId, proposeAll, txIdFor } from '../src/inbox';
 import type { InboxItem, InboxStatus, InboxStore } from '../src/inbox';
 import { reconcile } from '../src/reconcile';
+import { parseBankNotice } from '../src/bankNotice';
 import { handleApp, isAppAuthorized } from '../src/index';
 import { computeAlerts, openSnapshot, toolMonthReport, toolScold, toolSummary, toolTransactions, upcomingCharges } from '../src/tools';
 
@@ -261,5 +262,55 @@ describe('對帳', () => {
     expect(computeAlerts(ch, 91, -5).map((a) => a.type)).toEqual(['subscription_soon', 'subscription_today', 'budget_90', 'over_today']);
     expect(computeAlerts([], 89.9, 0)).toEqual([]);
     expect(computeAlerts([], null, 10)).toEqual([]);
+  });
+});
+
+describe('玉山每日帳務通知解析（假資料）', () => {
+  const table = `玉山網路銀行每日帳務訊息通知
+謹通知 您有 4 筆帳務通知，明細如下：
+類別 | 通知訊息 | 帳號 | 日期 | 幣別/金額 | 備註
+帳務異動 | 帳務異動-轉出 | ****1234 | 2026/12/05 | 交易金額：NTD 1,010 | 轉帳給小明
+帳務異動 | 帳務異動-轉入 | ****1234 | 2026/12/05 | 交易金額：NTD 2,000 | 
+帳務異動 | 帳務異動-轉出 | ****1234 | 2026/12/6 | 交易金額：NTD 85 | 全家便利商店
+帳務異動 | 帳務異動-轉出 | ****1234 | 2026/12/06 | 交易金額：NTD 3,000.50 | ATM提款`;
+  it('管線分隔的表格：方向、日期、金額、備註都對', async () => {
+    const r = parseBankNotice(table);
+    expect(r.expected).toBe(4);
+    expect(r.warnings).toEqual([]);
+    expect(r.rows).toEqual([
+      { date: '2026-12-05', direction: '轉出', amount: 1010, summary: '轉帳給小明' },
+      { date: '2026-12-05', direction: '轉入', amount: 2000 },
+      { date: '2026-12-06', direction: '轉出', amount: 85, summary: '全家便利商店' },
+      { date: '2026-12-06', direction: '轉出', amount: 3000.5, summary: 'ATM提款' },
+    ]);
+  });
+  it('每格一行（郵件轉純文字常見）、HTML 也能解析；筆數不符會警告', () => {
+    const lines = `您有 2 筆帳務通知\n帳務異動\n帳務異動-轉出\n****1234\n2026/12/01\n交易金額：NTD 100\n早餐\n帳務異動\n帳務異動-轉入\n****1234\n2026/12/02\n交易金額：NTD 50\n`;
+    const r = parseBankNotice(lines);
+    expect(r.rows).toEqual([
+      { date: '2026-12-01', direction: '轉出', amount: 100, summary: '早餐' },
+      { date: '2026-12-02', direction: '轉入', amount: 50 },
+    ]);
+    const html = '<table><tr><td>帳務異動</td><td>帳務異動-轉出</td><td>****1234</td><td>2026/12/03</td><td>交易金額：NTD 20</td><td>x</td></tr></table>';
+    expect(parseBankNotice(html).rows).toEqual([{ date: '2026-12-03', direction: '轉出', amount: 20, summary: 'x' }]);
+    expect(parseBankNotice(table.replace('您有 4 筆', '您有 5 筆')).warnings[0]).toMatch(/5 筆.*4 筆/);
+    expect(parseBankNotice('hello').warnings[0]).toMatch(/沒有找到/);
+    expect(parseBankNotice('帳務異動-轉出 | ****1 | 交易金額：NTD 5').warnings[0]).toMatch(/缺少日期/);
+  });
+  it('imbroke_reconcile 直接吃信件內文：對得上的消掉，剩下的列出', async () => {
+    const f = fakeStore();
+    const l = ledger();
+    l.transactions = [
+      tx({ amount: 1000, accountId: 'bank', method: 'bank_transfer', occurredAt: '2026-12-05T04:00:00.000Z' }),
+      tx({ amount: 10, accountId: 'bank', method: 'other', category: '手續費', merchant: '轉帳手續費', occurredAt: '2026-12-05T04:00:00.000Z' }),
+      tx({ amount: 85, accountId: 'bank', method: 'debit_card', occurredAt: '2026-12-06T04:00:00.000Z' }),
+    ];
+    const deps = { loadSnapshot: async () => openSnapshot(JSON.stringify(l), 'u'), inbox: f.store };
+    const r: any = JSON.parse(((await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'imbroke_reconcile', arguments: { notice_text: table } } }, deps, NOW)) as any).result.content[0].text);
+    expect(r.noticeParse).toMatchObject({ parsedRows: 4, expectedByEmail: 4 });
+    expect(r.matched).toBe(2);
+    expect(r.bankOnly.map((b: any) => b.amount).sort((a: number, b: number) => a - b)).toEqual([2000, 3001]);
+    const none: any = await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'imbroke_reconcile', arguments: {} } }, deps, NOW);
+    expect(none.result.isError).toBe(true);
   });
 });

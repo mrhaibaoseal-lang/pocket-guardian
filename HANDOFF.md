@@ -18,8 +18,8 @@
 - **工具**：`imbroke_summary`（含 `alerts`：扣款前 2 天／當天、預算 90%、今天超支）、`transactions`、`month_report`、`scold`（`hourly_wage` 由 Muse 讀打工薪水帳傳入）、`reconcile`（唯讀對帳：入帳晚 2～4 天、他行轉帳含手續費）、`propose`／`inbox_status`／`cancel`（待確認收件匣）。
 - **安全**：帳本只 SELECT；只寫自己的 `ai_inbox`；兩把獨立密語 `AI_TOKEN`（只 /mcp）與 `APP_TOKEN`（只 /app），都不是 `INGEST_TOKEN`；沒設／太短／兩把相同一律 401。測試會檢查寫入 SQL 只碰 ai_inbox。
 - **App 改動（只加不改）**：`core/aiInbox.ts`（待確認 → 本機交易，id＝`aitx-<收件匣 id>` 所以不會重複記帳）、`src/components/AiInboxCard.tsx`（總覽「AI 送來 N 筆待確認」卡，可改金額／品項／分類／時間／帳戶，並提醒前後一天同金額）、設定頁「AI 助理」兩個欄位、`useLedger` 的 `aiInbox／confirmAiItem／rejectAiItem`。`persist` 改成回傳上傳結果；確認時先合併上傳成功才回報「已處理」，失敗時再按一次確認只會重傳不會重複記帳；上次回報失敗的會在下次更新時自動補報。備註標「AI 補記（口頭／對帳）」，記成已鎖定的手動帳。
-- **驗證**：`tsc --noEmit` 通過；`vitest run` 96 項通過（含 Worker 測試）。App UI 沒有實機驗證（Windows 無法跑 iOS）。
-- **第 3 期尚未做的部分**：對帳來源格式（每日帳務通知 service@info.esunbank.com 是逐筆還是只有餘額、月對帳單是否加密）要先讀一封真的信，需使用者同意；Muse 排程要使用者在 Muse 端設定。
+- **驗證**：`tsc --noEmit` 通過；`vitest run` 通過（含 Worker 測試）。App UI 沒有實機驗證（Windows 無法跑 iOS）。
+- **第 3 期對帳解析**：`assistant-worker/src/bankNotice.ts` 解析玉山「每日帳務訊息通知」內文（表格：類別｜通知訊息｜帳號｜日期｜幣別/金額｜備註；轉出／轉入；只有日期）。`imbroke_reconcile` 直接收 `notice_text`。只用假資料測過（19 項 Worker 測試），還沒用真信驗證。讀信由 Muse／Claude 的 Gmail 連接器負責，Worker 不碰信箱也不保存內文。Muse 排程要使用者在 Muse 端設定。
 - **使用者要做**：① 合併 PR → 觸發 IPA；② `wrangler deploy`＋兩次 `wrangler secret put`（AI_TOKEN、APP_TOKEN）；③ 連接器加進 Muse 與 claude.ai；④ 新版 IPA 裝好後在設定填助理網址與 APP_TOKEN；⑤ 在 Muse 設定例行工作。
 
 ---
