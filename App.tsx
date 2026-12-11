@@ -32,6 +32,7 @@ import { Icon, type IconName } from './src/components/ui/Icon';
 import { PushedPage } from './src/components/ui/PushedPage';
 import { stripEmoji } from './src/components/ui/txVisual';
 import { DashboardScreen } from './src/screens/DashboardScreen';
+import { parseImbrokeLink } from './core';
 import { DebtsScreen } from './src/screens/DebtsScreen';
 import { SettingsAndSubsScreen } from './src/screens/SettingsAndSubsScreen';
 import { ShortcutsTestBenchScreen } from './src/screens/ShortcutsTestBenchScreen';
@@ -146,7 +147,7 @@ function DismissibleBanner({
 /* ------------------------------------------------------------------ */
 
 function MainShell() {
-  const { lastUndoableTx, lastToast, clearToast, clearUndo, setBannerPaused, softDeleteTx, syncFromCloud } = useLedger();
+  const { lastUndoableTx, lastToast, clearToast, clearUndo, setBannerPaused, softDeleteTx, syncFromCloud, ready, refreshAiInbox } = useLedger();
   const c = usePalette();
   const s = useThemedStyles(makeStyles);
   const insets = useInsets();
@@ -214,9 +215,31 @@ function MainShell() {
   const handleSelectTabRef = useRef(handleSelectTab);
   handleSelectTabRef.current = handleSelectTab;
 
-  // Deep links from iOS Home Screen / Lock Screen widgets (myledger://...)
+  // imbrokeaf://pending（Muse／Claude 的按鈕）：只切到總覽並捲到「AI 送來 N 筆待確認」，等存檔讀完再拉一次收件匣。
+  // 連結不帶任何資料，也不會確認、入帳或刪除；同一個連結 1.5 秒內重複送來只算一次。
+  const [pendingNavSeq, setPendingNavSeq] = useState(0);
+  const pendingNavHandledRef = useRef(0);
+  const lastLinkRef = useRef<{ url: string; at: number }>({ url: '', at: 0 });
+  useEffect(() => {
+    if (pendingNavSeq === 0 || pendingNavSeq === pendingNavHandledRef.current || !ready) return;
+    pendingNavHandledRef.current = pendingNavSeq;
+    refreshAiInbox().catch(() => undefined);
+  }, [pendingNavSeq, ready, refreshAiInbox]);
+
+  // Deep links from iOS Home Screen / Lock Screen widgets (myledger://...) and AI buttons (imbrokeaf://...)
   const handleDeepLink = useCallback(
     (rawUrl: string | null) => {
+      if (rawUrl && /^imbrokeaf:/i.test(rawUrl.trim())) {
+        if (parseImbrokeLink(rawUrl) !== 'pending') return; // 不認得就只開首頁
+        const now = Date.now();
+        if (lastLinkRef.current.url === rawUrl && now - lastLinkRef.current.at < 1500) return;
+        lastLinkRef.current = { url: rawUrl, at: now };
+        setActiveModal('none');
+        setShortcutsOpen(false);
+        handleSelectTabRef.current('dashboard');
+        setPendingNavSeq((n) => n + 1);
+        return;
+      }
       if (!rawUrl || !rawUrl.toLowerCase().startsWith('myledger://')) return;
       syncFromCloud().catch(() => undefined);
       try {
@@ -250,13 +273,17 @@ function MainShell() {
     [syncFromCloud],
   );
 
+  const initialUrlReadRef = useRef(false);
   useEffect(() => {
     if (Platform.OS === 'web') return;
-    Linking.getInitialURL()
-      .then((url) => {
-        if (url) handleDeepLink(url);
-      })
-      .catch(() => undefined);
+    if (!initialUrlReadRef.current) {
+      initialUrlReadRef.current = true;
+      Linking.getInitialURL()
+        .then((url) => {
+          if (url) handleDeepLink(url);
+        })
+        .catch(() => undefined);
+    }
     const sub = Linking.addEventListener('url', (event) => handleDeepLink(event.url));
     return () => sub.remove();
   }, [handleDeepLink]);
@@ -523,6 +550,7 @@ function MainShell() {
                 setActiveModal(m);
               }}
               onNavigateTab={(t) => handleSelectTab(t)}
+              focusPendingSignal={pendingNavSeq}
             />
           </View>
           <View style={{ width: pageWidth, flex: 1 }}>

@@ -12,6 +12,15 @@
 
 ---
 
+## 2026-12-11：深連結 imbrokeaf://pending（待審）
+
+- `app.json` 的 scheme 改成 `["myledger", "imbrokeaf"]`（保留原本給小工具用的 myledger）。
+- `core/deeplink.ts` 的 `parseImbrokeLink` 只認 `imbrokeaf://pending`（忽略大小寫、斜線、查詢字串）；其他都是 null → 只開首頁，不丟錯。
+- `App.tsx` 的 `handleDeepLink`：切到總覽、關掉彈窗、等存檔讀完（`ready`）再拉一次收件匣；`DashboardScreen` 捲到「AI 送來 N 筆待確認」區。冷啟動只讀一次 `getInitialURL`，同一連結 1.5 秒內重複只算一次。不帶 token／資料，不會確認、入帳或刪除。沿用既有 RN `Linking`（和 myledger 同一套），沒有新增 expo-linking 這個原生套件。
+- 不做推播。按鈕文字與連結建議在 `assistant-worker/README.md`。
+
+---
+
 ## 2026-12-11：修設定頁欄位重開後顯示空白（待合併／重新打包）
 
 - **原因**：設定頁在 App 啟動時就建好，輸入框用 `useState(meta.xxx)` 拷貝初始值，那時 AsyncStorage 還沒讀完；讀完後輸入框不更新，所以 X-Ingest-Token、助理網址、App 密語看起來是空的（主 Worker 網址因為有預設值才看起來還在）。存檔本身（`POCKET_GUARDIAN_META_V3_2`）沒有被清掉。
