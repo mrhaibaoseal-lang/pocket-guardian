@@ -9,5 +9,6 @@ database_name = "pocket-guardian-db"
 database_id = "04989ce0-5883-406d-a306-91549540eb8f"
 
 # 密語（不要寫在這裡）：
-#   npx wrangler secret put AI_TOKEN
+#   npx wrangler secret put AI_TOKEN   （給 AI：只能 /mcp）
+#   npx wrangler secret put APP_TOKEN  （給 App：只能 /app/*，要和 AI_TOKEN 不同）
 # 絕對不要設定帳本 Worker 的 INGEST_TOKEN 給這個 Worker。

@@ -12,14 +12,15 @@
 
 ---
 
-## 2026-12-11：AI 助理第 1 期（唯讀查詢）— 程式完成，待使用者部署
+## 2026-12-11：AI 助理第 1～3 期 — 第 1 期已合併（PR #5），第 2、3 期待審／待部署
 
-- **位置**：`assistant-worker/`（獨立 Worker `imbroke-assistant`，MCP over HTTP，`POST /mcp`）。App、帳本 Worker、`core/` 都沒動；只在 IPA workflow 的 paths-ignore 加了 `assistant-worker/**`，改它不會觸發打包。
-- **工具**：`imbroke_summary`、`imbroke_transactions`、`imbroke_month_report`、`imbroke_scold`（`hourly_wage` 由 Muse 讀打工薪水帳後傳入，沒傳用 App 設定）。算法直接用 `core/`（`buildSummary`、`computeSafeToSpend`、`scold`），回覆附雲端資料更新時間。
-- **安全**：只 SELECT `ledger_snapshot`（測試會檢查原始碼沒有寫入 SQL、沒有 INGEST_TOKEN／loadLedger）；只認新的 `AI_TOKEN`（未設或少於 16 字元一律 401）。
-- **驗證**：`npm test` 10 項通過、`tsc --noEmit` 通過、esbuild 打包成功。尚未對真實 D1 測過。
-- **使用者要做**：照 `assistant-worker/README.md`：`wrangler deploy`、`wrangler secret put AI_TOKEN`（新密語），再把 `.../mcp` 加進 Muse 和 claude.ai 連接器。
-- **下一步**：使用者部署並用過後，做第 2 期（`ai_inbox` 表＋App 確認卡，需要 IPA 打包；建議 Sonnet）。第 3 期（提醒＋對帳，建議 Opus）開工前要先請使用者同意讓 AI 讀一封真的玉山對帳單和每日通知。
+- **Worker**：`assistant-worker/`（`imbroke-assistant`，MCP over HTTP，`POST /mcp`；App 端點 `/app/inbox`、`/app/resolve`）。步驟與 Muse 例行工作提示詞在 `assistant-worker/README.md`。
+- **工具**：`imbroke_summary`（含 `alerts`：扣款前 2 天／當天、預算 90%、今天超支）、`transactions`、`month_report`、`scold`（`hourly_wage` 由 Muse 讀打工薪水帳傳入）、`reconcile`（唯讀對帳：入帳晚 2～4 天、他行轉帳含手續費）、`propose`／`inbox_status`／`cancel`（待確認收件匣）。
+- **安全**：帳本只 SELECT；只寫自己的 `ai_inbox`；兩把獨立密語 `AI_TOKEN`（只 /mcp）與 `APP_TOKEN`（只 /app），都不是 `INGEST_TOKEN`；沒設／太短／兩把相同一律 401。測試會檢查寫入 SQL 只碰 ai_inbox。
+- **App 改動（只加不改）**：`core/aiInbox.ts`（待確認 → 本機交易，id＝`aitx-<收件匣 id>` 所以不會重複記帳）、`src/components/AiInboxCard.tsx`（總覽「AI 送來 N 筆待確認」卡，可改金額／品項／分類／時間／帳戶，並提醒前後一天同金額）、設定頁「AI 助理」兩個欄位、`useLedger` 的 `aiInbox／confirmAiItem／rejectAiItem`。`persist` 改成回傳上傳結果；確認時先合併上傳成功才回報「已處理」，失敗時再按一次確認只會重傳不會重複記帳；上次回報失敗的會在下次更新時自動補報。備註標「AI 補記（口頭／對帳）」，記成已鎖定的手動帳。
+- **驗證**：`tsc --noEmit` 通過；`vitest run` 96 項通過（含 Worker 測試）。App UI 沒有實機驗證（Windows 無法跑 iOS）。
+- **第 3 期尚未做的部分**：對帳來源格式（每日帳務通知 service@info.esunbank.com 是逐筆還是只有餘額、月對帳單是否加密）要先讀一封真的信，需使用者同意；Muse 排程要使用者在 Muse 端設定。
+- **使用者要做**：① 合併 PR → 觸發 IPA；② `wrangler deploy`＋兩次 `wrangler secret put`（AI_TOKEN、APP_TOKEN）；③ 連接器加進 Muse 與 claude.ai；④ 新版 IPA 裝好後在設定填助理網址與 APP_TOKEN；⑤ 在 Muse 設定例行工作。
 
 ---
 
