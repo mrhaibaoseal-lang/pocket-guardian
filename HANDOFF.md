@@ -12,6 +12,14 @@
 
 ---
 
+## 2026-12-11：修設定頁欄位重開後顯示空白（待合併／重新打包）
+
+- **原因**：設定頁在 App 啟動時就建好，輸入框用 `useState(meta.xxx)` 拷貝初始值，那時 AsyncStorage 還沒讀完；讀完後輸入框不更新，所以 X-Ingest-Token、助理網址、App 密語看起來是空的（主 Worker 網址因為有預設值才看起來還在）。存檔本身（`POCKET_GUARDIAN_META_V3_2`）沒有被清掉。
+- **修法**：`SettingsAndSubsScreen.tsx` 輸入框直接綁 `meta`；助理網址預設 `https://imbroke-assistant.mr-haibaoseal.workers.dev`（以前存過空值也改用預設），重裝後只要填 App 密語。
+- **沒做**：剪貼簿匯入設定、Keychain 備份（Feather 重簽換憑證後 Keychain 多半讀不到）。若 Feather 換 Bundle ID 就是另一個 App，存檔會是全新的，這個修法救不了。
+
+---
+
 ## 2026-12-11：AI 助理第 1～3 期 — 第 1 期已合併（PR #5），第 2、3 期待審／待部署
 
 - **Worker**：`assistant-worker/`（`imbroke-assistant`，MCP over HTTP，`POST /mcp`；App 端點 `/app/inbox`、`/app/resolve`）。步驟與 Muse 例行工作提示詞在 `assistant-worker/README.md`。
