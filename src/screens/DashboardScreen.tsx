@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import type { ActiveModal } from '../components/ActionSheetModals';
 import { AnimatedRollingNumber, LiquidLightTube, TactilePressable } from '../components/iosAnimations';
@@ -17,6 +17,8 @@ interface DashboardScreenProps {
   bottomInsetPadding?: number;
   onOpenModal: (modal: ActiveModal, presetCategory?: string) => void;
   onNavigateTab: (tab: TabTarget) => void;
+  /** 每次收到 imbrokeaf://pending 就加一：捲到「AI 送來 N 筆待確認」區。 */
+  focusPendingSignal?: number;
 }
 
 const QUICK_CATEGORIES = ['超商', '食物', '飲料', '車費'] as const;
@@ -27,6 +29,7 @@ export function DashboardScreen({
   bottomInsetPadding = 120,
   onOpenModal,
   onNavigateTab,
+  focusPendingSignal = 0,
 }: DashboardScreenProps) {
   const { data, summary, settleEveningPiggy, updateTxCategory } = useLedger();
   const { safe, balances, radar, upcoming, settings } = summary;
@@ -55,8 +58,15 @@ export function DashboardScreen({
 
   const todayLeft = Math.floor(safe.todayLeft);
 
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const [aiCardY, setAiCardY] = useState(0);
+  useEffect(() => {
+    if (focusPendingSignal > 0) scrollRef.current?.scrollTo({ y: Math.max(0, aiCardY - 8), animated: true });
+  }, [focusPendingSignal, aiCardY]);
+
   return (
     <ScrollView
+      ref={scrollRef}
       style={s.screen}
       contentContainerStyle={{ paddingTop: topInsetPadding, paddingBottom: bottomInsetPadding }}
       showsVerticalScrollIndicator={false}
@@ -103,7 +113,9 @@ export function DashboardScreen({
         </View>
       </View>
 
-      <AiInboxCard />
+      <View onLayout={(e) => setAiCardY(e.nativeEvent.layout.y)}>
+        <AiInboxCard />
+      </View>
 
       {/* ---------- Quick add ---------- */}
       <Section header="快速記一筆現金">

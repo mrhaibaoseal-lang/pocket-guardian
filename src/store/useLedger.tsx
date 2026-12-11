@@ -154,6 +154,8 @@ interface LedgerContextValue {
   syncFromCloud: () => Promise<void>;
   pushToCloud: () => Promise<void>;
   resetDemoData: () => void;
+  /** 存檔讀完（設定、帳本都載入了）。深連結要等這個才動作。 */
+  ready: boolean;
   aiInbox: AiInboxItem[];
   refreshAiInbox: () => Promise<void>;
   confirmAiItem: (id: string, edits: AiConfirmEdits) => Promise<boolean>;
@@ -175,6 +177,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [lastToast, setLastToastState] = useState<string | null>(null);
   const [toastSeq, setToastSeq] = useState<number>(0);
   const [bannerPaused, setBannerPaused] = useState<boolean>(false);
+  const [ready, setReady] = useState<boolean>(false);
 
   const dataRef = useRef<LedgerData>(data);
   dataRef.current = data;
@@ -399,6 +402,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         // Keep initial state on storage read failure
       } finally {
         hydratedRef.current = true;
+        setReady(true);
         pullAndMergeFromCloud(true).catch(() => undefined);
       }
     })();
@@ -1223,12 +1227,14 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       syncFromCloud,
       pushToCloud,
       resetDemoData,
+      ready,
       aiInbox,
       refreshAiInbox,
       confirmAiItem,
       rejectAiItem,
     }),
     [
+      ready,
       aiInbox,
       confirmAiItem,
       refreshAiInbox,
