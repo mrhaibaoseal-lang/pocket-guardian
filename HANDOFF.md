@@ -12,6 +12,17 @@
 
 ---
 
+## 2026-12-11：AI 助理第 1 期（唯讀查詢）— 程式完成，待使用者部署
+
+- **位置**：`assistant-worker/`（獨立 Worker `imbroke-assistant`，MCP over HTTP，`POST /mcp`）。App、帳本 Worker、`core/` 都沒動；只在 IPA workflow 的 paths-ignore 加了 `assistant-worker/**`，改它不會觸發打包。
+- **工具**：`imbroke_summary`、`imbroke_transactions`、`imbroke_month_report`、`imbroke_scold`（`hourly_wage` 由 Muse 讀打工薪水帳後傳入，沒傳用 App 設定）。算法直接用 `core/`（`buildSummary`、`computeSafeToSpend`、`scold`），回覆附雲端資料更新時間。
+- **安全**：只 SELECT `ledger_snapshot`（測試會檢查原始碼沒有寫入 SQL、沒有 INGEST_TOKEN／loadLedger）；只認新的 `AI_TOKEN`（未設或少於 16 字元一律 401）。
+- **驗證**：`npm test` 10 項通過、`tsc --noEmit` 通過、esbuild 打包成功。尚未對真實 D1 測過。
+- **使用者要做**：照 `assistant-worker/README.md`：`wrangler deploy`、`wrangler secret put AI_TOKEN`（新密語），再把 `.../mcp` 加進 Muse 和 claude.ai 連接器。
+- **下一步**：使用者部署並用過後，做第 2 期（`ai_inbox` 表＋App 確認卡，需要 IPA 打包；建議 Sonnet）。第 3 期（提醒＋對帳，建議 Opus）開工前要先請使用者同意讓 AI 讀一封真的玉山對帳單和每日通知。
+
+---
+
 ## 2026-12-11：每次打包自動遞增版本號（同 PR #3）
 
 - `.github/workflows/build-sidestore-ipa.yml` 新增「Stamp version and build number」步驟：版本＝app.json 的「主.次」＋`github.run_number`（例如 3.3.62），build 號＝run number；同時寫進 app.json（主程式）、小工具 Info.plist、Xcode MARKETING_VERSION／CURRENT_PROJECT_VERSION，以及 `src/buildInfo.ts`（打包時間、commit）。Feather 讀 IPA 版本號，所以每次打包都會跳號。
