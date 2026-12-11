@@ -93,6 +93,8 @@ export function SettingsAndSubsScreen({
 
   const [workerUrlStr, setWorkerUrlStr] = useState(meta.workerUrl);
   const [tokenStr, setTokenStr] = useState(meta.ingestToken);
+  const [aiUrlStr, setAiUrlStr] = useState(meta.assistantUrl);
+  const [aiTokenStr, setAiTokenStr] = useState(meta.assistantToken);
 
   const refreshedMs = Date.parse(meta.sidestoreRefreshedAt) || Date.now();
   const sidestoreDaysLeft = Math.max(0, 7 - Math.floor((Date.now() - refreshedMs) / 86400000));
@@ -306,6 +308,33 @@ export function SettingsAndSubsScreen({
                     updateMeta({ ingestToken: v });
                   }}
                   placeholder="選填"
+                />
+              </CellBox>
+            </Section>
+            <Section
+              header="AI 助理（選填）"
+              footer="填 ImbrokeAF 助理 Worker 的網址與「App 密語」（APP_TOKEN）。這不是上面的 X-Ingest-Token，也不是給 AI 用的密語。填了之後，AI 送來的待確認帳會出現在總覽。"
+            >
+              <CellBox>
+                <Text style={s.fieldLabel}>助理網址</Text>
+                <FieldInline
+                  value={aiUrlStr}
+                  onChangeText={(v) => {
+                    setAiUrlStr(v);
+                    updateMeta({ assistantUrl: v.trim() });
+                  }}
+                  placeholder="https://imbroke-assistant.xxx.workers.dev"
+                />
+              </CellBox>
+              <CellBox>
+                <Text style={s.fieldLabel}>App 密語</Text>
+                <FieldInline
+                  value={aiTokenStr}
+                  onChangeText={(v) => {
+                    setAiTokenStr(v);
+                    updateMeta({ assistantToken: v.trim() });
+                  }}
+                  placeholder="APP_TOKEN"
                 />
               </CellBox>
             </Section>

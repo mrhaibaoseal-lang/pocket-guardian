@@ -74,13 +74,36 @@ export function upcomingCharges(subs: Subscription[], now: string, days: number)
   return out.sort((a, b) => a.due.localeCompare(b.due));
 }
 
+export interface Alert {
+  type: 'subscription_soon' | 'subscription_today' | 'budget_90' | 'over_today';
+  message: string;
+}
+
+/** 給 Muse 每天早上判斷要不要提醒：扣款前 2 天與當天、這期預算用到 90%、今天已超支。 */
+export function computeAlerts(
+  charges: Array<{ name: string; amount: number; due: string; daysAway: number }>,
+  budgetUsedPct: number | null,
+  todayLeft: number,
+): Alert[] {
+  const out: Alert[] = [];
+  for (const c of charges) {
+    if (c.daysAway === 0) out.push({ type: 'subscription_today', message: `今天扣款：${c.name} $${c.amount}` });
+    else if (c.daysAway === 2) out.push({ type: 'subscription_soon', message: `2 天後（${c.due}）扣款：${c.name} $${c.amount}` });
+  }
+  if (budgetUsedPct !== null && budgetUsedPct >= 90) out.push({ type: 'budget_90', message: `這期預算已用 ${budgetUsedPct}%` });
+  if (todayLeft < 0) out.push({ type: 'over_today', message: `今天已超支 $${Math.abs(todayLeft)}` });
+  return out;
+}
+
 export function toolSummary(snap: Snapshot, now: string) {
   const { settings, transactions, subscriptions } = snap.data;
   const sum = buildSummary(settings, transactions, subscriptions, now);
   const s = sum.safe;
   const budgetUsedPct =
     settings.monthlyBudget > 0 ? Math.round((s.spentThisCycle / settings.monthlyBudget) * 1000) / 10 : null;
+  const charges = upcomingCharges(subscriptions, now, 62);
   return {
+    alerts: computeAlerts(charges, budgetUsedPct, Math.floor(s.todayLeft)),
     balances: { ...sum.balances, total: round(sum.balances.bank + sum.balances.cash) },
     todayLeft: Math.floor(s.todayLeft),
     dailyAllowance: s.dailyAllowance,
@@ -97,7 +120,7 @@ export function toolSummary(snap: Snapshot, now: string) {
     weather: s.weather,
     batteryPercent: s.batteryPercent,
     microSpend: sum.radar,
-    upcomingCharges: upcomingCharges(subscriptions, now, 62),
+    upcomingCharges: charges,
     lastReconciledAt: sum.lastReconciledAt,
     dataFreshness: freshness(snap, now),
   };

@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import type { ActiveModal } from '../components/ActionSheetModals';
 import { AnimatedRollingNumber, LiquidLightTube, TactilePressable } from '../components/iosAnimations';
+import { AiInboxCard } from '../components/AiInboxCard';
 import { Icon, IconTile } from '../components/ui/Icon';
 import { LargeTitle, Row, Section } from '../components/ui/List';
 import { categoryVisual } from '../components/ui/txVisual';
@@ -101,6 +102,8 @@ export function DashboardScreen({
           <Stat label="每日額度" value={safe.dailyAllowance} />
         </View>
       </View>
+
+      <AiInboxCard />
 
       {/* ---------- Quick add ---------- */}
       <Section header="快速記一筆現金">

@@ -6,3 +6,4 @@ export * from './ledger';
 export * from './scold';
 export * from './summary';
 export * from './memoryLedger';
+export * from './aiInbox';

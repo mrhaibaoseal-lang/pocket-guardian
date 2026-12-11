@@ -1,22 +1,23 @@
 /**
- * ImbrokeAF 助理 Worker（第 1 期：唯讀查詢）
+ * ImbrokeAF 助理 Worker
  *
- * - 只對 D1 ledger_snapshot 下 SELECT；沒有任何寫入。不使用帳本 Worker 的 loadLedger（那個會寫回）。
- * - 只認自己的 AI_TOKEN；不讀、不需要帳本 Worker 的 INGEST_TOKEN。
- * - MCP 端點：POST /mcp（Authorization: Bearer <AI_TOKEN>，或網址 ?token=<AI_TOKEN>）。
+ * - 帳本（D1 ledger_snapshot）永遠只 SELECT；不使用帳本 Worker 的 loadLedger（那個會寫回）。
+ * - 唯一會寫的表是自己的 ai_inbox（AI 送來、等使用者在 App 確認的帳）。
+ * - 兩把各自獨立的密語，都不是帳本 Worker 的 INGEST_TOKEN：
+ *     AI_TOKEN  → POST /mcp          （AI：查帳、對帳、送待確認、查／取消待確認）
+ *     APP_TOKEN → GET  /app/inbox    （App：讀待確認）
+ *                 POST /app/resolve  （App：回報已確認／已拒絕）
+ *   AI_TOKEN 碰不到 /app，APP_TOKEN 碰不到 /mcp。
  */
+import { d1InboxStore } from './inbox';
+import type { D1Like, InboxStore } from './inbox';
 import { handleRpc } from './mcp';
 import { openSnapshot } from './tools';
 
 export interface Env {
-  DB: {
-    prepare(query: string): {
-      bind(...values: unknown[]): {
-        first<T = Record<string, unknown>>(): Promise<T | null>;
-      };
-    };
-  };
+  DB: D1Like;
   AI_TOKEN?: string;
+  APP_TOKEN?: string;
 }
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
@@ -35,14 +36,23 @@ export function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/** 沒設密語就一律拒絕（fail closed）。 */
-export function isAuthorized(req: Request, url: URL, env: Env): boolean {
-  const token = env.AI_TOKEN;
-  if (!token || token.length < 16) return false;
-  const given =
-    req.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ?? url.searchParams.get('token') ?? '';
-  return safeEqual(given, token);
+function given(req: Request, url: URL): string {
+  return (
+    req.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ??
+    req.headers.get('X-App-Token') ??
+    url.searchParams.get('token') ??
+    ''
+  );
 }
+
+function checkToken(req: Request, url: URL, token: string | undefined, other: string | undefined): boolean {
+  // 沒設、太短、或兩把一樣一律拒絕（fail closed）。
+  if (!token || token.length < 16 || token === other) return false;
+  return safeEqual(given(req, url), token);
+}
+
+export const isAuthorized = (req: Request, url: URL, env: Env) => checkToken(req, url, env.AI_TOKEN, env.APP_TOKEN);
+export const isAppAuthorized = (req: Request, url: URL, env: Env) => checkToken(req, url, env.APP_TOKEN, env.AI_TOKEN);
 
 async function loadSnapshot(env: Env) {
   const row = await env.DB.prepare(`SELECT data_json, updated_at FROM ledger_snapshot WHERE id = ?`)
@@ -51,10 +61,40 @@ async function loadSnapshot(env: Env) {
   return openSnapshot(row?.data_json ?? null, row?.updated_at ?? null);
 }
 
+export async function handleApp(req: Request, url: URL, store: InboxStore, now: string): Promise<Response> {
+  if (url.pathname === '/app/inbox' && req.method === 'GET') {
+    return json({ ok: true, items: await store.list(['pending'], 100) });
+  }
+  if (url.pathname === '/app/resolve' && req.method === 'POST') {
+    let b: { id?: string; status?: string; txId?: string | null };
+    try {
+      b = (await req.json()) as typeof b;
+    } catch {
+      return json({ ok: false, error: 'bad json' }, 400);
+    }
+    if (!b.id || (b.status !== 'confirmed' && b.status !== 'rejected')) return json({ ok: false, error: 'id 與 status 必填' }, 400);
+    const item = await store.get(b.id);
+    if (!item) return json({ ok: false, error: 'not found' }, 404);
+    if (item.status === b.status) return json({ ok: true, status: item.status, already: true });
+    const changed = await store.resolvePending(b.id, b.status, now, b.status === 'confirmed' ? (b.txId ?? null) : null);
+    if (!changed) return json({ ok: false, error: `目前狀態是 ${item.status}`, status: item.status }, 409);
+    return json({ ok: true, status: b.status });
+  }
+  return json({ error: 'not found' }, 404);
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
     if (url.pathname === '/' || url.pathname === '/health') return json({ ok: true, service: 'imbroke-assistant' });
+    const store = d1InboxStore(env.DB);
+    const now = new Date().toISOString();
+
+    if (url.pathname.startsWith('/app/')) {
+      if (!isAppAuthorized(req, url, env)) return json({ error: 'unauthorized' }, 401);
+      return handleApp(req, url, store, now);
+    }
+
     if (url.pathname !== '/mcp') return json({ error: 'not found' }, 404);
     if (!isAuthorized(req, url, env)) return json({ error: 'unauthorized' }, 401);
     if (req.method === 'GET' || req.method === 'DELETE') return new Response(null, { status: 405 });
@@ -66,10 +106,9 @@ export default {
     } catch {
       return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
     }
-    const now = new Date().toISOString();
-    const loader = () => loadSnapshot(env);
+    const deps = { loadSnapshot: () => loadSnapshot(env), inbox: store };
     const msgs = Array.isArray(body) ? body : [body];
-    const results = (await Promise.all(msgs.map((m) => handleRpc(m as any, loader, now)))).filter((r) => r !== null);
+    const results = (await Promise.all(msgs.map((m) => handleRpc(m as never, deps, now)))).filter((r) => r !== null);
     if (results.length === 0) return new Response(null, { status: 202 });
     return json(Array.isArray(body) ? results : results[0]);
   },

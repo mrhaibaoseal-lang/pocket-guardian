@@ -1,4 +1,9 @@
 /** 最小的 MCP（Streamable HTTP、無狀態 JSON-RPC）實作，不需要任何套件。 */
+import { proposeAll } from './inbox';
+import type { InboxStore, ProposalInput } from './inbox';
+import { parseBankNotice } from './bankNotice';
+import { reconcile } from './reconcile';
+import type { BankRow } from './reconcile';
 import { toolMonthReport, toolScold, toolSummary, toolTransactions } from './tools';
 import type { Snapshot } from './tools';
 
@@ -59,9 +64,93 @@ export const TOOLS = [
     },
     annotations: READ_ONLY,
   },
+  {
+    name: 'imbroke_reconcile',
+    description:
+      '對帳（唯讀）：把銀行明細（你從對帳單／每日帳務通知解析出來的逐筆資料）和帳本的銀行帳戶比對，回傳「銀行有、帳本沒有」（可能漏記）和「帳本有、銀行沒有」。已處理刷卡入帳晚 2～4 天、他行轉帳金額含手續費。結果只列給使用者看；使用者同意的才用 imbroke_propose 送進收件匣。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        bank_rows: {
+          type: 'array',
+          maxItems: 400,
+          items: {
+            type: 'object',
+            properties: {
+              date: { type: 'string', description: '入帳日 YYYY-MM-DD' },
+              direction: { type: 'string', enum: ['轉出', '轉入'] },
+              amount: { type: 'number', exclusiveMinimum: 0 },
+              summary: { type: 'string', description: '摘要／對方' },
+            },
+            required: ['date', 'direction', 'amount'],
+            additionalProperties: false,
+          },
+        },
+        notice_text: {
+          type: 'string',
+          description:
+            '玉山「網路銀行每日帳務訊息通知」信件內文（可把多封串在一起，每封只給一次）。會自動解析成逐筆明細；也可以和 bank_rows 一起給。你負責讀信（Gmail），本工具不碰信箱也不保存內文。',
+        },
+        from: { type: 'string', description: '比對起日，預設明細最早一天' },
+        to: { type: 'string', description: '比對迄日，預設明細最晚一天' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+  },
+  {
+    name: 'imbroke_propose',
+    description:
+      '送出一筆或多筆「待確認」的帳到使用者的 App 收件匣（不會直接入帳，使用者要在 App 按確認，確認前可改）。口頭記帳：帳戶、時間、分類由你從使用者的話判斷，沒提到才用預設（cash、現在）。對帳補記：source 用 reconcile。10 分鐘內相同內容會被忽略。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['expense', 'income'] },
+              account: { type: 'string', enum: ['cash', 'bank'], description: '預設 cash' },
+              amount: { type: 'number', exclusiveMinimum: 0 },
+              item: { type: 'string', description: '品項／對象' },
+              category: { type: 'string' },
+              occurred_at: { type: 'string', description: 'ISO 8601；沒帶時區視為台北時間；預設現在' },
+              source: { type: 'string', enum: ['verbal', 'reconcile'], description: '預設 verbal' },
+              note: { type: 'string' },
+            },
+            required: ['kind', 'amount', 'item'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['items'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'imbroke_inbox_status',
+    description: '查看收件匣：不給 id 就列出待確認與最近處理過的；給 id 查單筆（pending 待確認／confirmed 已入帳／rejected 已拒絕／cancelled 已取消）。',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
+    annotations: READ_ONLY,
+  },
+  {
+    name: 'imbroke_cancel',
+    description: '取消一筆還沒確認的待確認帳（已確認或已拒絕的不能取消）。這不會動到帳本。',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
-type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
+export interface Deps {
+  loadSnapshot: () => Promise<Snapshot>;
+  inbox: InboxStore;
+}
+
+type Rpc ={ jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
 
 function ok(id: Rpc['id'], result: unknown) {
   return { jsonrpc: '2.0', id: id ?? null, result };
@@ -70,16 +159,17 @@ function err(id: Rpc['id'], code: number, message: string) {
   return { jsonrpc: '2.0', id: id ?? null, error: { code, message } };
 }
 
-/** loader 只會在真的需要資料時才呼叫（只做 SELECT）。 */
-export async function handleRpc(msg: Rpc, loader: () => Promise<Snapshot>, now: string) {
+/** 帳本只在需要時才讀（只做 SELECT）；唯一會寫的是 deps.inbox（ai_inbox 表）。 */
+export async function handleRpc(msg: Rpc, deps: Deps, now: string) {
   if (msg.id === undefined || msg.id === null) return null; // notification
   switch (msg.method) {
     case 'initialize':
       return ok(msg.id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
-        serverInfo: { name: 'imbroke-assistant', version: '1.0.0' },
-        instructions: 'ImbrokeAF 記帳唯讀助理。只能查詢，不能記帳或修改。回答時請附上資料更新時間。',
+        serverInfo: { name: 'imbroke-assistant', version: '2.0.0' },
+        instructions:
+          'ImbrokeAF 記帳助理。查詢都是唯讀；imbroke_propose 只會送「待確認」到使用者的 App，使用者按確認後才入帳，你無法改帳、刪帳或調預算。回答時附上資料更新時間。',
       });
     case 'ping':
       return ok(msg.id, {});
@@ -90,12 +180,40 @@ export async function handleRpc(msg: Rpc, loader: () => Promise<Snapshot>, now: 
       const a = msg.params?.arguments ?? {};
       if (!TOOLS.some((t) => t.name === name)) return err(msg.id, -32602, `未知工具：${name}`);
       try {
-        const snap = await loader();
         let out: unknown;
-        if (name === 'imbroke_summary') out = toolSummary(snap, now);
-        else if (name === 'imbroke_transactions') out = toolTransactions(snap, a, now);
-        else if (name === 'imbroke_month_report') out = toolMonthReport(snap, a.month, now);
-        else out = toolScold(snap, { item: String(a.item ?? ''), price: Number(a.price), mode: a.mode, hourlyWage: a.hourly_wage }, now);
+        if (name === 'imbroke_propose') {
+          const items: ProposalInput[] = (Array.isArray(a.items) ? a.items : []).map((i: any) => ({ ...i, occurredAt: i.occurred_at }));
+          out = { note: '已送進 App 收件匣，使用者按確認後才會入帳。', results: await proposeAll(deps.inbox, items, now) };
+        } else if (name === 'imbroke_inbox_status') {
+          if (a.id) out = { item: await deps.inbox.get(String(a.id)) };
+          else
+            out = {
+              pending: await deps.inbox.list(['pending'], 50),
+              recentlyResolved: await deps.inbox.list(['confirmed', 'rejected', 'cancelled'], 20),
+            };
+        } else if (name === 'imbroke_cancel') {
+          const id = String(a.id);
+          const item = await deps.inbox.get(id);
+          if (!item) throw new Error('找不到這筆');
+          const done = await deps.inbox.resolvePending(id, 'cancelled', now, null);
+          out = { id, cancelled: done, status: done ? 'cancelled' : item.status, note: done ? '已取消' : `目前狀態是 ${item.status}，不能取消` };
+        } else if (name === 'imbroke_reconcile') {
+          const snap = await deps.loadSnapshot();
+          const parsed = a.notice_text ? parseBankNotice(String(a.notice_text)) : null;
+          const rows: BankRow[] = [...(Array.isArray(a.bank_rows) ? a.bank_rows : []), ...(parsed?.rows ?? [])];
+          if (rows.length === 0) throw new Error(`沒有可比對的銀行明細。${parsed?.warnings.join(' ') ?? '請提供 notice_text 或 bank_rows。'}`);
+          out = {
+            ...(parsed ? { noticeParse: { parsedRows: parsed.rows.length, expectedByEmail: parsed.expected, warnings: parsed.warnings } } : {}),
+            ...reconcile(rows, snap.data.transactions, { from: a.from, to: a.to }),
+            dataFreshness: { cloudUpdatedAt: snap.updatedAt, queriedAt: now },
+          };
+        } else {
+          const snap = await deps.loadSnapshot();
+          if (name === 'imbroke_summary') out = toolSummary(snap, now);
+          else if (name === 'imbroke_transactions') out = toolTransactions(snap, a, now);
+          else if (name === 'imbroke_month_report') out = toolMonthReport(snap, a.month, now);
+          else out = toolScold(snap, { item: String(a.item ?? ''), price: Number(a.price), mode: a.mode, hourlyWage: a.hourly_wage }, now);
+        }
         return ok(msg.id, { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
       } catch (e) {
         return ok(msg.id, { isError: true, content: [{ type: 'text', text: `查詢失敗：${(e as Error).message}` }] });

@@ -9,6 +9,8 @@ import {
   createAtm,
   createIncome,
   createManualExpense,
+  aiTxId,
+  buildAiTransaction,
   DEFAULT_SETTINGS,
   MemoryLedger,
   mergeLedgerData,
@@ -19,6 +21,8 @@ import {
 } from '../../core';
 import type {
   AccountId,
+  AiConfirmEdits,
+  AiInboxItem,
   DashboardSummary,
   DebtDirection,
   EventSource,
@@ -59,6 +63,9 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Re
 export interface AppMeta {
   workerUrl: string;
   ingestToken: string;
+  /** ImbrokeAF 助理 Worker 網址與 App 密語（不是 INGEST_TOKEN，也不是 AI 密語）。 */
+  assistantUrl: string;
+  assistantToken: string;
   sidestoreRefreshedAt: string;
 }
 
@@ -145,6 +152,10 @@ interface LedgerContextValue {
   syncFromCloud: () => Promise<void>;
   pushToCloud: () => Promise<void>;
   resetDemoData: () => void;
+  aiInbox: AiInboxItem[];
+  refreshAiInbox: () => Promise<void>;
+  confirmAiItem: (id: string, edits: AiConfirmEdits) => Promise<boolean>;
+  rejectAiItem: (id: string) => Promise<boolean>;
 }
 
 const LedgerContext = createContext<LedgerContextValue | null>(null);
@@ -154,6 +165,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [meta, setMeta] = useState<AppMeta>({
     workerUrl: 'https://pocket-guardian-api.mr-haibaoseal.workers.dev',
     ingestToken: '',
+    assistantUrl: '',
+    assistantToken: '',
     sidestoreRefreshedAt: new Date().toISOString(),
   });
   const [lastUndoableId, setLastUndoableId] = useState<string | null>(null);
@@ -405,7 +418,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   }, [pullAndMergeFromCloud]);
 
   const persist = useCallback(
-    (next: LedgerData, syncCloud: boolean | { syncCloud?: boolean; replaceCloud?: boolean } = true) => {
+    (next: LedgerData, syncCloud: boolean | { syncCloud?: boolean; replaceCloud?: boolean } = true): Promise<boolean> => {
       localMutationSeqRef.current += 1;
       const sanitized = sanitizeLedgerData(next);
       const clone: LedgerData = {
@@ -429,9 +442,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         typeof syncCloud === 'object' && syncCloud.replaceCloud !== undefined
           ? Boolean(syncCloud.replaceCloud)
           : false;
-      if (shouldSync) {
-        pushStateToCloudSilent(clone, shouldReplace);
-      }
+      return shouldSync ? pushStateToCloudSilent(clone, shouldReplace) : Promise.resolve(true);
     },
     [pushStateToCloudSilent],
   );
@@ -984,6 +995,134 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     triggerHaptic('warning');
   }, [persist, savePurged, setLastToast, triggerHaptic]);
 
+
+  // ───────── AI 助理待確認收件匣（第 2 期）─────────
+  const [aiInbox, setAiInbox] = useState<AiInboxItem[]>([]);
+  const aiBusyRef = useRef<boolean>(false);
+
+  const assistantFetch = useCallback(async (path: string, init: RequestInit = {}): Promise<Response | null> => {
+    const base = metaRef.current.assistantUrl.trim().replace(/\/+$/, '');
+    const token = metaRef.current.assistantToken.trim();
+    if (!base || !token) return null;
+    try {
+      return await fetchWithTimeout(`${base}${path}`, {
+        ...init,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
+      });
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const resolveAiItem = useCallback(
+    async (id: string, status: 'confirmed' | 'rejected'): Promise<boolean> => {
+      const res = await assistantFetch('/app/resolve', {
+        method: 'POST',
+        body: JSON.stringify({ id, status, txId: status === 'confirmed' ? aiTxId(id) : null }),
+      });
+      // 409（已被取消或處理過）也當作這筆已經不用再顯示。
+      return !!res && (res.ok || res.status === 409 || res.status === 404);
+    },
+    [assistantFetch],
+  );
+
+  const refreshAiInbox = useCallback(async () => {
+    if (aiBusyRef.current) return;
+    aiBusyRef.current = true;
+    try {
+      const res = await assistantFetch('/app/inbox');
+      if (!res || !res.ok) return;
+      const json = (await res.json()) as { items?: AiInboxItem[] };
+      const items = Array.isArray(json.items) ? json.items : [];
+      // 自我修復：這筆的帳已經記在手機、也上傳完成，只是上次回報沒成功 → 補回報，不再顯示。
+      const known = new Set(dataRef.current.transactions.map((t) => t.id));
+      const shown: AiInboxItem[] = [];
+      for (const it of items) {
+        if (known.has(aiTxId(it.id)) && !pendingPushRef.current && inFlightPushCountRef.current === 0) {
+          if (await resolveAiItem(it.id, 'confirmed')) continue;
+        }
+        shown.push(it);
+      }
+      setAiInbox(shown);
+    } catch {
+      // 連不上就維持原樣
+    } finally {
+      aiBusyRef.current = false;
+    }
+  }, [assistantFetch, resolveAiItem]);
+
+  const confirmAiItem = useCallback(
+    async (id: string, edits: AiConfirmEdits): Promise<boolean> => {
+      const item = aiInbox.find((i) => i.id === id);
+      if (!item) return false;
+      if (!Number.isFinite(edits.amount) || edits.amount <= 0) {
+        setLastToast('金額不正確');
+        return false;
+      }
+      const txId = aiTxId(id);
+      let tx = dataRef.current.transactions.find((t) => t.id === txId) ?? null;
+      let uploaded = true;
+      if (!tx) {
+        const now = new Date().toISOString();
+        const ledger = new MemoryLedger(dataRef.current);
+        tx = buildAiTransaction(item, edits, now);
+        ledger.upsert(tx);
+        uploaded = await persist(ledger.data);
+      } else {
+        // 上次已記在手機但沒傳成功：這次只重傳，不會再記一筆。
+        uploaded = await persist(dataRef.current);
+      }
+      if (!uploaded) {
+        setLastToast('已記在手機，但還沒上傳雲端；連上網後再按一次確認即可（不會重複記帳）');
+        return false;
+      }
+      const reported = await resolveAiItem(id, 'confirmed');
+      setLastUndoableId(tx.id);
+      setLastToast(`✅ 已記 ${tx.merchant} $${tx.amount}`);
+      triggerHaptic('success');
+      if (reported) setAiInbox((prev) => prev.filter((i) => i.id !== id));
+      else setLastToast('帳已記好，但還沒回報給助理；稍後會自動補報');
+      return true;
+    },
+    [aiInbox, persist, resolveAiItem, setLastToast, triggerHaptic],
+  );
+
+  const rejectAiItem = useCallback(
+    async (id: string): Promise<boolean> => {
+      const ok = await resolveAiItem(id, 'rejected');
+      if (ok) {
+        setAiInbox((prev) => prev.filter((i) => i.id !== id));
+        triggerHaptic('light');
+      } else {
+        setLastToast('沒連上助理，稍後再試');
+      }
+      return ok;
+    },
+    [resolveAiItem, setLastToast, triggerHaptic],
+  );
+
+  useEffect(() => {
+    if (!meta.assistantUrl || !meta.assistantToken) {
+      setAiInbox([]);
+      return;
+    }
+    const kick = () => {
+      if (hydratedRef.current) refreshAiInbox().catch(() => undefined);
+    };
+    const first = setTimeout(kick, 1500);
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') kick();
+    });
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') kick();
+    }, 20000);
+    return () => {
+      clearTimeout(first);
+      sub.remove();
+      clearInterval(timer);
+    };
+  }, [meta.assistantUrl, meta.assistantToken, refreshAiInbox]);
+
   const deleteInboxEvent = useCallback(
     (eventId: string) => {
       const next: LedgerData = {
@@ -1080,8 +1219,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       syncFromCloud,
       pushToCloud,
       resetDemoData,
+      aiInbox,
+      refreshAiInbox,
+      confirmAiItem,
+      rejectAiItem,
     }),
     [
+      aiInbox,
+      confirmAiItem,
+      refreshAiInbox,
+      rejectAiItem,
       addAtmTransfer,
       addDebt,
       addIncome,
