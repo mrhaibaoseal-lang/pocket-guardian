@@ -1,6 +1,6 @@
 # HANDOFF.md — 跨工具／跨模型交接紀錄
 
-> **最後更新時間**：2026-12-11 (UTC+8)
+> **最後更新時間**：2026-12-12 (UTC+8)
 > **最後更新 Agent**：Claude Code（Opus 5.5）— 漏帳修正（分支 claude/project-thread-ltent1，待合併＋Worker 部署）
 > **專案路徑**：`C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger`
 > **Git 分支與最新狀態**：`main`（已同步寫入主工作區並推送 `origin/main` 觸發 IPA 打包）
@@ -9,6 +9,18 @@
 > - `C:\Users\mrhai\Downloads\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.cline\worktrees\40249\smart-ledger\PocketGuardian-SideStore.ipa`
+
+---
+
+## 2026-12-12：AI 待確認帳 Bark 推播（助理 Worker 2.1.0）
+
+- **只改 `assistant-worker/`**（不重打包 IPA；workflow 的 paths-ignore 排除這個資料夾），沒動 App、帳本 Worker、帳本資料。
+- `src/push.ts`：`imbroke_propose` 送進新的待確認 → 推一則（app＝`imbroke`、open＝`imbrokeaf://pending`、Bark id `imbroke-pending` 新的蓋舊的）；每小時排程把放了 12～36 小時還沒處理的合併催一次（同一筆只催一次、台灣 0–8 點不催）。格式照打工薪水帳 shiftpay-bridge 1.1.0。
+- 推播經 service binding `PUSH` → 金魚腦 `lazytodo-muse` 的 `PushHub`（一律加密）。Bark 金鑰只在 lazytodo-muse，這裡沒有任何金鑰。
+- 新表 `imbroke_push_log`（防重複）。原始碼測試改成「寫入 SQL 只碰 ai_inbox／imbroke_push_log」。
+- 部署：Cloudflare Workers Builds（`imbroke-assistant`）合併到 main 就自動部署。
+- 測試推播：叫 Claude／Muse 用 `imbroke_propose` 送一筆 1 元測試 → iPhone 跳「ImbrokeAF｜AI 送來 1 筆待確認」→ 點了到待確認 → 按拒絕。工具回傳 `push.sent=true` 代表 PushHub 已收下。
+- **其他值得推、但這次沒做的**（見 `/mnt/project-files/plans/Bark推播-ImbrokeAF規劃.md`）：每日對帳摘要、固定扣款前 2 天／當天、預算 90%／今天超支、捷徑自動記帳停擺警告、週報／月報。
 
 ---
 

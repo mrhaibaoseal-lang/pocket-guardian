@@ -13,11 +13,15 @@ import { d1InboxStore } from './inbox';
 import type { D1Like, InboxStore } from './inbox';
 import { handleRpc } from './mcp';
 import { openSnapshot } from './tools';
+import { notifyQueued, remindPending } from './push';
+import type { PushHub } from './push';
 
 export interface Env {
   DB: D1Like;
   AI_TOKEN?: string;
   APP_TOKEN?: string;
+  /** service binding → 金魚腦 lazytodo-muse 的 PushHub（Bark 金鑰與加密都在那邊）。沒綁就不推。 */
+  PUSH?: PushHub;
 }
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
@@ -106,10 +110,30 @@ export default {
     } catch {
       return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
     }
-    const deps = { loadSnapshot: () => loadSnapshot(env), inbox: store };
+    const deps = {
+      loadSnapshot: () => loadSnapshot(env),
+      inbox: store,
+      afterQueued: (items: Parameters<typeof notifyQueued>[2]) => notifyQueued(env.DB, env.PUSH, items),
+    };
     const msgs = Array.isArray(body) ? body : [body];
     const results = (await Promise.all(msgs.map((m) => handleRpc(m as never, deps, now)))).filter((r) => r !== null);
     if (results.length === 0) return new Response(null, { status: 202 });
     return json(Array.isArray(body) ? results : results[0]);
   },
+
+  /** 每小時：待確認放了 12 小時還沒處理就推播催一次（src/push.ts）。 */
+  async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<void> {
+    ctx.waitUntil(runScheduled(env));
+  },
 };
+
+export async function runScheduled(env: Env, nowMs = Date.now()) {
+  if (!env.PUSH) return { reminded: 0, skipped: 'no-binding' };
+  try {
+    const pending = await d1InboxStore(env.DB).list(['pending'], 100);
+    return await remindPending(env.DB, env.PUSH, pending, nowMs);
+  } catch (e) {
+    console.error(`imbroke remind failed: ${(e as Error)?.message || e}`);
+    return { reminded: 0, error: String((e as Error)?.message || e) };
+  }
+}
