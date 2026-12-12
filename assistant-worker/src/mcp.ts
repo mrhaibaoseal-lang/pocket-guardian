@@ -1,6 +1,6 @@
 /** 最小的 MCP（Streamable HTTP、無狀態 JSON-RPC）實作，不需要任何套件。 */
 import { proposeAll } from './inbox';
-import type { InboxStore, ProposalInput } from './inbox';
+import type { InboxItem, InboxStore, ProposalInput } from './inbox';
 import { parseBankNotice } from './bankNotice';
 import { reconcile } from './reconcile';
 import type { BankRow } from './reconcile';
@@ -148,6 +148,8 @@ export const TOOLS = [
 export interface Deps {
   loadSnapshot: () => Promise<Snapshot>;
   inbox: InboxStore;
+  /** 送進新的待確認之後呼叫（Bark 推播）；失敗不影響送出。 */
+  afterQueued?: (items: InboxItem[]) => Promise<unknown>;
 }
 
 type Rpc ={ jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
@@ -167,7 +169,7 @@ export async function handleRpc(msg: Rpc, deps: Deps, now: string) {
       return ok(msg.id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
-        serverInfo: { name: 'imbroke-assistant', version: '2.0.0' },
+        serverInfo: { name: 'imbroke-assistant', version: '2.1.0' },
         instructions:
           'ImbrokeAF 記帳助理。查詢都是唯讀；imbroke_propose 只會送「待確認」到使用者的 App，使用者按確認後才入帳，你無法改帳、刪帳或調預算。回答時附上資料更新時間。',
       });
@@ -183,7 +185,21 @@ export async function handleRpc(msg: Rpc, deps: Deps, now: string) {
         let out: unknown;
         if (name === 'imbroke_propose') {
           const items: ProposalInput[] = (Array.isArray(a.items) ? a.items : []).map((i: any) => ({ ...i, occurredAt: i.occurred_at }));
-          out = { note: '已送進 App 收件匣，使用者按確認後才會入帳。', results: await proposeAll(deps.inbox, items, now) };
+          const results = await proposeAll(deps.inbox, items, now);
+          const queued: InboxItem[] = [];
+          for (const r of results) if (r.result === 'queued' && r.id) { const it = await deps.inbox.get(r.id); if (it) queued.push(it); }
+          let push: unknown;
+          if (queued.length && deps.afterQueued) {
+            try { push = await deps.afterQueued(queued); } catch (e) { push = { error: String((e as Error)?.message || e) }; }
+          }
+          const pushed = !!push && typeof push === 'object' && 'sent' in (push as object);
+          out = {
+            note: pushed
+              ? '已送進 App 收件匣，也已推播到使用者的 iPhone（點通知就打開待確認）。使用者按確認後才會入帳，不用再另外推播。'
+              : '已送進 App 收件匣，使用者按確認後才會入帳。',
+            results,
+            ...(push ? { push } : {}),
+          };
         } else if (name === 'imbroke_inbox_status') {
           if (a.id) out = { item: await deps.inbox.get(String(a.id)) };
           else

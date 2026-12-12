@@ -12,3 +12,14 @@ database_id = "04989ce0-5883-406d-a306-91549540eb8f"
 #   npx wrangler secret put AI_TOKEN   （給 AI：只能 /mcp）
 #   npx wrangler secret put APP_TOKEN  （給 App：只能 /app/*，要和 AI_TOKEN 不同）
 # 絕對不要設定帳本 Worker 的 INGEST_TOKEN 給這個 Worker。
+
+# 每小時看一次：AI 送來 12 小時還沒確認的帳，推播催一次（src/push.ts）
+[triggers]
+crons = ["0 * * * *"]
+
+# Bark 推播：金鑰與加密只在金魚腦（lazytodo-muse）的 Worker，這裡透過 service binding 交給它的 PushHub 送。
+# lazytodo-muse 要先部署 1.4.0 以上，這支才部署得上去。
+[[services]]
+binding = "PUSH"
+service = "lazytodo-muse"
+entrypoint = "PushHub"

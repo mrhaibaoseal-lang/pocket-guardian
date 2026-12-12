@@ -207,12 +207,12 @@ describe('MCP 與驗證', () => {
     expect((await post({ id: 'nope', status: 'confirmed' })).status).toBe(404);
     expect((await post({ id: r.id, status: 'cancelled' })).status).toBe(400);
   });
-  it('原始碼：寫入 SQL 只碰 ai_inbox；沒有 INGEST_TOKEN／loadLedger／saveLedger', () => {
+  it('原始碼：寫入 SQL 只碰 ai_inbox／imbroke_push_log；沒有 INGEST_TOKEN／loadLedger／saveLedger', () => {
     for (const f of readdirSync(new URL('../src', import.meta.url))) {
       const src = readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
       for (const m of src.matchAll(/`([^`]*)`|'([^'\n]*)'/g)) {
         const sql = m[1] ?? m[2] ?? '';
-        if (/\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|REPLACE)\b\s+(INTO|TABLE|IF|FROM|\w+\s+SET)/i.test(sql)) expect(sql).toMatch(/ai_inbox/);
+        if (/\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|REPLACE)\b\s+(INTO|TABLE|IF|FROM|\w+\s+SET)/i.test(sql)) expect(sql).toMatch(/ai_inbox|imbroke_push_log/);
       }
       expect(src).not.toMatch(/INGEST_TOKEN|loadLedger|saveLedger/);
       expect(src).not.toMatch(/ledger_snapshot[^`']*\b(INSERT|UPDATE|DELETE)\b/i);

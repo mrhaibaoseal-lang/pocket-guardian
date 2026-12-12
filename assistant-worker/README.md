@@ -86,6 +86,15 @@ Markdown 寫法：`[📥 到 ImbrokeAF 確認](imbrokeaf://pending)`。按鈕文
 
 注意：有些聊天介面只允許 https 連結，點自訂 scheme 可能沒反應。Muse 確定能做按鈕時直接用上面的連結；claude.ai 若不能點，可以退而求其次回覆文字「打開 App → 總覽 → AI 送來待確認」。
 
+
+## Bark 推播（待確認的帳）
+
+- `imbroke_propose` 送進至少一筆新的待確認，就推一則到 iPhone：大標題 ImbrokeAF、副標題「AI 送來 N 筆待確認」、內容列前 3 筆（品項＋金額），點了打開 `imbrokeaf://pending`。同一次呼叫合併成一則；重複（10 分鐘內同內容被忽略）的不推。工具回傳多一個 `push` 欄位。
+- 每小時排程（`[triggers] crons`）：放了 12～36 小時還沒處理的，合併成一則「還有 N 筆帳沒確認」催一次。同一筆只催一次；台灣 0–8 點不催。
+- 推播統一交給金魚腦 Worker `lazytodo-muse` 的 `PushHub`（service binding `PUSH`），Bark 金鑰與加密都只在那邊，**這支 Worker 不存任何 Bark 金鑰**。沒綁或推失敗都不影響送待確認。
+- 防重複紀錄表 `imbroke_push_log`（只存 `new:<id>`／`remind:<id>`、時間、成功與否，不存金額品項）。帳本照樣只 SELECT。
+- 測試：叫 Claude／Muse「幫我記一筆 1 元測試推播」→ 應該跳通知 → 點通知打開待確認 → 在 App 按拒絕即可。
+
 ## 開發
 
 ```
