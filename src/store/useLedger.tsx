@@ -52,6 +52,31 @@ const DEFAULT_ASSISTANT_URL = 'https://imbroke-assistant.mr-haibaoseal.workers.d
 const CLOUD_TIMEOUT_MS = 15000;
 const PUSH_FAIL_NOTICE_AFTER = 3;
 
+type CloudFailure = 'auth' | 'http' | 'bad';
+
+class CloudSyncError extends Error {
+  constructor(
+    readonly kind: CloudFailure,
+    readonly status?: number,
+  ) {
+    super(status ? `HTTP ${status}` : kind);
+  }
+}
+
+/** Says why the cloud could not be read, so the banner points at the real cause. */
+export function cloudFailureMessage(err: unknown): string {
+  const suffix = '（目前使用本機離線帳本）';
+  if (err instanceof CloudSyncError) {
+    if (err.kind === 'auth') return `⚠️ 雲端拒絕連線：X-Ingest-Token 密語不對或沒填${suffix}`;
+    if (err.kind === 'http') return `⚠️ 雲端回應錯誤 ${err.status}${suffix}`;
+    return `⚠️ 雲端回傳的帳本格式不對${suffix}`;
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return `⚠️ 雲端連線逾時（超過 ${CLOUD_TIMEOUT_MS / 1000} 秒）${suffix}`;
+  }
+  return `⚠️ 雲端連線失敗，請檢查網路${suffix}`;
+}
+
 async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CLOUD_TIMEOUT_MS);
@@ -184,6 +209,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const metaRef = useRef<AppMeta>(meta);
   metaRef.current = meta;
   const hydratedRef = useRef<boolean>(false);
+  // Resolves once the saved ledger and settings (網址、密語) are loaded. A widget tap can open the app
+  // and ask for a sync before that; it must wait, or it goes out without the 密語 and gets 401.
+  const hydrationGateRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
+  if (!hydrationGateRef.current) {
+    let resolve: () => void = () => undefined;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    hydrationGateRef.current = { promise, resolve };
+  }
   const inFlightPushCountRef = useRef<number>(0);
   const localMutationSeqRef = useRef<number>(0);
   const pendingPushRef = useRef<boolean>(false);
@@ -281,6 +316,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const pullAndMergeFromCloud = useCallback(
     async (silent = false) => {
       try {
+        if (!hydratedRef.current) await hydrationGateRef.current?.promise;
         if (silent && inFlightPushCountRef.current > 0) return;
         const baseUrl = metaRef.current.workerUrl.replace(/\/+$/, '');
         if (!baseUrl) return;
@@ -288,13 +324,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         const res = await fetchWithTimeout(`${baseUrl}/api/state`, {
           headers: metaRef.current.ingestToken ? { 'X-Ingest-Token': metaRef.current.ingestToken } : {},
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw new CloudSyncError(res.status === 401 ? 'auth' : 'http', res.status);
         const json = (await res.json()) as { ok?: boolean; data?: LedgerData };
         // If user edited/deleted anything locally while GET was in flight, discard stale GET snapshot
         if (silent && (localMutationSeqRef.current !== seqBeforeFetch || inFlightPushCountRef.current > 0)) {
           return;
         }
-        if (json.ok && json.data) {
+        if (!json.ok || !json.data) throw new CloudSyncError('bad');
+        // The widget reads the same cloud copy: redraw it now that the app has confirmed it is reachable.
+        reloadWidgets();
+        {
           const { merged, newlySyncedTxs } = mergeLedgerData(dataRef.current, withoutPurged(json.data));
           const mergedJson = JSON.stringify(merged);
           const currentJson = JSON.stringify(dataRef.current);
@@ -331,9 +370,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             setLastToast(`☁️ 已自動同步捷徑入帳：${label} $${Math.round(latest.amount)}`);
           }
         }
-      } catch {
+      } catch (err) {
         if (!silent) {
-          setLastToast('⚠️ 雲端連線失敗（目前使用本機離線帳本）');
+          setLastToast(cloudFailureMessage(err));
         }
       }
     },
@@ -381,13 +420,13 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         }
         if (savedMeta) {
           const parsedMeta = JSON.parse(savedMeta) as Partial<AppMeta>;
-          setMeta((prev) => {
-            const nextMeta = { ...prev, ...parsedMeta };
-            // 以前存過空的網址時，仍用預設網址。
-            if (!nextMeta.assistantUrl) nextMeta.assistantUrl = DEFAULT_ASSISTANT_URL;
-            metaRef.current = nextMeta;
-            return nextMeta;
-          });
+          const nextMeta = { ...metaRef.current, ...parsedMeta };
+          // 以前存過空的網址時，仍用預設網址。
+          if (!nextMeta.assistantUrl) nextMeta.assistantUrl = DEFAULT_ASSISTANT_URL;
+          // Set the ref right away (not inside the state updater, which React may run later),
+          // so the sync that starts below already sends the saved 密語.
+          metaRef.current = nextMeta;
+          setMeta(nextMeta);
         }
         if (savedData) {
           const parsed = sanitizeLedgerData(JSON.parse(savedData) as LedgerData);
@@ -402,6 +441,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         // Keep initial state on storage read failure
       } finally {
         hydratedRef.current = true;
+        hydrationGateRef.current?.resolve();
         setReady(true);
         pullAndMergeFromCloud(true).catch(() => undefined);
       }
