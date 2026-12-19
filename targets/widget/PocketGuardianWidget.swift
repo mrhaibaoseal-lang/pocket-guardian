@@ -115,6 +115,12 @@ enum PocketWidgetStorage {
         return (Date().timeIntervalSince1970 - ts) <= seconds
     }
 
+    /// When the cloud numbers on screen were last fetched successfully (nil = never).
+    static func fetchedAt() -> Date? {
+        let ts = UserDefaults.standard.double(forKey: fetchedAtKey)
+        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+    }
+
     static func recentStatusText() -> String? {
         let defaults = UserDefaults.standard
         let ts = defaults.double(forKey: statusTimeKey)
@@ -147,7 +153,7 @@ enum PocketWidgetFetcher {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 8
+        request.timeoutInterval = 15
 
         PocketWidgetStorage.addAuthHeader(&request)
 
@@ -227,7 +233,7 @@ struct QuickWidgetExpenseIntent: AppIntent {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 8
+        request.timeoutInterval = 15
         PocketWidgetStorage.addAuthHeader(&request)
 
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
@@ -279,6 +285,26 @@ struct PocketEntry: TimelineEntry {
     let payload: WidgetSummaryPayload
     let statusText: String?
     var hint: String? = nil
+    /// Time of the last successful cloud fetch. The footer shows this, not the timeline time,
+    /// so a failed refresh no longer looks like a fresh one.
+    var fetchedAt: Date? = PocketWidgetStorage.fetchedAt()
+}
+
+/// Footer text: "16:59 更新", or a warning once the numbers are more than 30 minutes old.
+func freshnessLabel(_ entry: PocketEntry, verb: String) -> String {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "HH:mm"
+    guard let fetched = entry.fetchedAt else { return "尚未連上雲端" }
+    let time = formatter.string(from: fetched)
+    if entry.date.timeIntervalSince(fetched) > 30 * 60 {
+        let cal = Calendar.current
+        if !cal.isDate(fetched, inSameDayAs: entry.date) {
+            formatter.dateFormat = "M/d HH:mm"
+            return "⚠︎ 停在 \(formatter.string(from: fetched))"
+        }
+        return "⚠︎ 停在 \(time)"
+    }
+    return "\(time) \(verb)"
 }
 
 struct PocketProvider: AppIntentTimelineProvider {
@@ -450,9 +476,7 @@ struct PocketGuardianWidgetEntryView: View {
         if let status = entry.statusText, !status.isEmpty {
             return cleanStatus(status)
         }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return "\(formatter.string(from: entry.date)) 更新"
+        return freshnessLabel(entry, verb: "更新")
     }
 
     var budgetFraction: CGFloat {
@@ -629,9 +653,7 @@ struct PocketQuickAddWidgetEntryView: View {
         if let status = entry.statusText, !status.isEmpty {
             return cleanStatus(status)
         }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return "\(formatter.string(from: entry.date)) 同步"
+        return freshnessLabel(entry, verb: "同步")
     }
 
     var balanceColor: Color {

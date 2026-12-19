@@ -1,6 +1,6 @@
 # HANDOFF.md — 跨工具／跨模型交接紀錄
 
-> **最後更新時間**：2026-12-12 (UTC+8)
+> **最後更新時間**：2026-12-19 (UTC+8)
 > **最後更新 Agent**：Claude Code（Opus 5.5）— 漏帳修正（分支 claude/project-thread-ltent1，待合併＋Worker 部署）
 > **專案路徑**：`C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger`
 > **Git 分支與最新狀態**：`main`（已同步寫入主工作區並推送 `origin/main` 觸發 IPA 打包）
@@ -9,6 +9,15 @@
 > - `C:\Users\mrhai\Downloads\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.cline\worktrees\40249\smart-ledger\PocketGuardian-SideStore.ipa`
+
+---
+
+## 2026-12-19：修「雲端連線失敗」橫幅與小工具假裝有更新
+
+- **原因**：點小工具（myledger:// 深連結）冷啟動 App 時，`handleDeepLink` 馬上呼叫 `syncFromCloud`，那時 AsyncStorage 還沒讀完，`metaRef` 的 X-Ingest-Token 是空的 → Worker 回 401 → 紅色橫幅。接著背景同步（讀完存檔後）其實成功，所以雲端 updated_at 會跟截圖同一分鐘。另外讀完存檔時 `metaRef` 是在 setMeta 的 updater 裡才設，React 可能晚跑，第一次背景同步也可能沒帶密語。
+- **小工具**：底下「HH:mm 更新」用的是 timeline 時間，不是真的抓到資料的時間，所以抓失敗也看起來像剛更新；App 打開、同步成功但沒有新帳時也不會叫小工具重畫。
+- **修法**（`src/store/useLedger.tsx`、`targets/widget/PocketGuardianWidget.swift`）：同步先等存檔讀完（hydration gate）；`metaRef` 直接設；同步成功就 `reloadWidgets()`；橫幅改成說出原因（401 密語／HTTP 碼／逾時／網路）；小工具顯示真正抓到資料的時間，超過 30 分鐘顯示「⚠︎ 停在 HH:mm」；小工具請求逾時 8→15 秒。
+- **沒動**：Worker、D1 資料。D1 帳本約 200KB（193 筆交易、120 個事件），之後若出現「逾時」或「回應錯誤 1102/503」再看 Worker CPU。
 
 ---
 
