@@ -76,6 +76,7 @@ export interface SafeToSpend {
   spentThisCycle: number;
   pendingSubscriptions: number;
   trueAvailable: number;
+  /** Negative when over budget (or below the safety floor when no budget is set). */
   remainingMonthlyBudget: number;
   trackA: number;
   trackB: number;
@@ -125,8 +126,8 @@ export function computeSafeToSpend(
   const dailyAllowance = Math.max(0, Math.floor(hasCustomBudget ? trackA : trackB));
   const todayLeft = round(dailyAllowance - spentToday);
   const remainingMonthlyBudget = hasCustomBudget
-    ? Math.max(0, round(settings.monthlyBudget - spentThisCycle - pendingSubs))
-    : Math.max(0, round(trueAvailable - settings.safetyFloor));
+    ? round(settings.monthlyBudget - spentThisCycle - pendingSubs)
+    : round(trueAvailable - settings.safetyFloor);
   const belowSafetyFloor = trueAvailable < settings.safetyFloor;
 
   const ratio = dailyAllowance > 0 ? spentToday / dailyAllowance : spentToday > 0 ? Infinity : 0;

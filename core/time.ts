@@ -50,7 +50,10 @@ export function taipeiLocalToIso(local: string, referenceIso?: string): string |
   if (shortWithTime) {
     const [, mo, d, h, mi, s] = shortWithTime;
     const refYear = referenceIso ? Number(taipeiDate(referenceIso).slice(0, 4)) : new Date().getUTCFullYear();
-    const utc = Date.UTC(refYear, +mo - 1, +d, +h, +mi, s ? +s : 0) - TAIPEI_OFFSET_MS;
+    const at = (year: number) => Date.UTC(year, +mo - 1, +d, +h, +mi, s ? +s : 0) - TAIPEI_OFFSET_MS;
+    // No year on the screen: a date well after the reference is last year's (12/31 seen on 1/1).
+    const refMs = referenceIso ? Date.parse(referenceIso) : Date.now();
+    const utc = at(refYear) > refMs + 2 * DAY_MS ? at(refYear - 1) : at(refYear);
     return new Date(utc).toISOString();
   }
 

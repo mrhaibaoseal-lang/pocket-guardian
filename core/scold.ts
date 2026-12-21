@@ -32,13 +32,14 @@ export function scold(
   const radar = computeMicroRadar(txs, now);
   const feel = convertToFeelings(price, settings);
   const afterAvailable = s.trueAvailable - price;
-  const afterDaily = Math.max(0, Math.floor((afterAvailable - settings.safetyFloor) / s.daysRemaining));
+  const afterDaily = Math.max(0, Math.floor((s.remainingMonthlyBudget - price) / s.daysRemaining));
   const afterTodayLeft = s.todayLeft - price;
   const seed = Math.round(price) + item.length;
   const name = item.trim() || '這個東西';
 
+  const breaksFloor = afterAvailable < settings.safetyFloor;
   let verdict: ScoldResult['verdict'] = 'ok';
-  if (afterAvailable < settings.safetyFloor || price > s.dailyAllowance * 3) verdict = 'stop';
+  if (breaksFloor || price > s.dailyAllowance * 3) verdict = 'stop';
   else if (afterTodayLeft < 0 || price > s.dailyAllowance) verdict = 'think';
 
   const facts: string[] = [
@@ -56,7 +57,7 @@ export function scold(
       ok: [`好啦，預算內，${name}可以買，但別養成習慣`],
     },
     data: {
-      stop: [`系統判定：購買 ${name} 將跌破安全底線`],
+      stop: [breaksFloor ? `系統判定：購買 ${name} 將跌破安全底線` : `系統判定：${name} 超過每日額度的 3 倍`],
       think: [`系統判定：購買 ${name} 將使今日超支`],
       ok: [`系統判定：${name} 在今日額度內`],
     },

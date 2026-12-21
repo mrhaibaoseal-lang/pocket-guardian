@@ -15,6 +15,7 @@ import {
   emptyLedger,
   guessSource,
   looksLikeAccountChange,
+  maskSensitiveText,
   MemoryLedger,
   mergeLedgerData,
   normalizeRawInput,
@@ -30,7 +31,7 @@ export interface Env {
     prepare(query: string): {
       bind(...values: unknown[]): {
         first<T = Record<string, unknown>>(): Promise<T | null>;
-        run(): Promise<unknown>;
+        run(): Promise<{ meta?: { changes?: number } } | unknown>;
       };
     };
   };
@@ -83,36 +84,77 @@ async function ensureTable(env: Env): Promise<void> {
     .run();
 }
 
-async function loadLedger(env: Env): Promise<MemoryLedger> {
-  await ensureTable(env);
-  const row = await env.DB.prepare(`SELECT data_json FROM ledger_snapshot WHERE id = ?`)
-    .bind('default')
-    .first<{ data_json: string }>();
-  if (!row?.data_json) {
-    return new MemoryLedger(emptyLedger());
-  }
-  try {
-    const parsed = JSON.parse(row.data_json) as LedgerData;
-    const ledger = new MemoryLedger(parsed);
-    const cleanedJson = JSON.stringify(ledger.data);
-    if (cleanedJson !== row.data_json) {
-      await saveLedger(env, ledger, new Date().toISOString());
-    }
-    return ledger;
-  } catch {
-    return new MemoryLedger(emptyLedger());
-  }
+interface LoadedLedger {
+  ledger: MemoryLedger;
+  /** updated_at of the row that was read; null when there is no row yet. */
+  version: string | null;
+  /** The self-healing sanitizer changed something that should be written back. */
+  dirty: boolean;
 }
 
-async function saveLedger(env: Env, ledger: MemoryLedger, now: string): Promise<void> {
+class CorruptLedgerError extends Error {}
+class WriteConflictError extends Error {}
+
+async function readVersion(env: Env): Promise<string | null> {
   await ensureTable(env);
-  await env.DB.prepare(
-    `INSERT INTO ledger_snapshot (id, data_json, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`,
-  )
-    .bind('default', JSON.stringify(ledger.data), now)
-    .run();
+  const row = await env.DB.prepare(`SELECT updated_at FROM ledger_snapshot WHERE id = ?`)
+    .bind('default')
+    .first<{ updated_at: string }>();
+  return row?.updated_at ?? null;
+}
+
+/** Read only. A row that cannot be parsed is an error, never an empty ledger that would overwrite it. */
+async function loadLedger(env: Env): Promise<LoadedLedger> {
+  await ensureTable(env);
+  const row = await env.DB.prepare(`SELECT data_json, updated_at FROM ledger_snapshot WHERE id = ?`)
+    .bind('default')
+    .first<{ data_json: string; updated_at: string }>();
+  if (!row) return { ledger: new MemoryLedger(emptyLedger()), version: null, dirty: false };
+  let ledger: MemoryLedger;
+  try {
+    ledger = new MemoryLedger(JSON.parse(row.data_json) as LedgerData);
+  } catch {
+    throw new CorruptLedgerError('雲端帳本資料損壞，已停止寫入以免蓋掉');
+  }
+  return { ledger, version: row.updated_at, dirty: JSON.stringify(ledger.data) !== row.data_json };
+}
+
+/** Writes only if the row is still the one that was read. Returns the new version, or null when someone else wrote first. */
+async function saveLedger(env: Env, ledger: MemoryLedger, base: string | null): Promise<string | null> {
+  let next = new Date().toISOString();
+  // The version must always move forward, even for two writes in the same millisecond.
+  if (base && next <= base) next = new Date(Date.parse(base) + 1).toISOString();
+  const json = JSON.stringify(ledger.data);
+  const stmt =
+    base === null
+      ? env.DB.prepare(
+          `INSERT INTO ledger_snapshot (id, data_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+        ).bind('default', json, next)
+      : env.DB.prepare(
+          `UPDATE ledger_snapshot SET data_json = ?, updated_at = ? WHERE id = ? AND updated_at = ?`,
+        ).bind(json, next, 'default', base);
+  const res = (await stmt.run()) as { meta?: { changes?: number } };
+  return (res?.meta?.changes ?? 0) > 0 ? next : null;
+}
+
+const MAX_WRITE_TRIES = 6;
+
+/**
+ * Read → change → write, redone from a fresh read when another request (possibly in another
+ * isolate, which the in-memory queue cannot see) wrote in between. `change` may run several times.
+ */
+async function updateLedger<T>(
+  env: Env,
+  change: (loaded: LoadedLedger) => { ledger: MemoryLedger; save: boolean; result: T },
+): Promise<{ result: T; ledger: MemoryLedger; version: string | null }> {
+  for (let i = 0; i < MAX_WRITE_TRIES; i++) {
+    const loaded = await loadLedger(env);
+    const { ledger, save, result } = change(loaded);
+    if (!save) return { result, ledger, version: loaded.version };
+    const version = await saveLedger(env, ledger, loaded.version);
+    if (version) return { result, ledger, version };
+  }
+  throw new WriteConflictError('雲端正在忙，請再試一次');
 }
 
 function checkAuth(req: Request, url: URL, env: Env): boolean {
@@ -338,105 +380,128 @@ async function enhanceWithWorkersAiIfNeeded(
   return rawInput;
 }
 
-export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
-    if (req.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
+async function handleRequest(req: Request, env: Env): Promise<Response> {
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
 
-    const url = new URL(req.url);
-    const now = new Date().toISOString();
+  const url = new URL(req.url);
+  const now = new Date().toISOString();
 
-    if (!checkAuth(req, url, env)) {
-      return jsonResponse({ ok: false, error: 'Unauthorized token' }, 401);
-    }
+  if (!checkAuth(req, url, env)) {
+    return jsonResponse({ ok: false, error: 'Unauthorized token' }, 401);
+  }
 
-    // 1. Health & Widget Summary endpoint
-    if (url.pathname === '/api/widget-summary' || url.pathname === '/') {
-      const ledger = await loadLedger(env);
-      ledger.chargeSubscriptions(now);
-      const summary = ledger.summary(now);
+  // 1. Health & Widget Summary endpoint (never writes)
+  if (url.pathname === '/api/widget-summary' || url.pathname === '/') {
+    const { ledger } = await loadLedger(env);
+    ledger.chargeSubscriptions(now);
+    const summary = ledger.summary(now);
+    return jsonResponse({
+      ok: true,
+      widget: widgetPayload(summary),
+      summary,
+    });
+  }
+
+  // 2. Shortcut / AppIntent Ingest endpoint (serialized to prevent 0.1s race condition)
+  if (url.pathname === '/api/ingest' || url.pathname === '/api/webhook/apple-pay') {
+    return runSerialized(async () => {
+      const { source, raw } = await extractRawInput(req, url);
+      const normOrig = normalizeRawInput(raw);
+      // The AI can take seconds, so it runs before the ledger is read for writing.
+      const { ledger: peek } = await loadLedger(env);
+      const ownSuffix = peek.data.settings.ownAccountSuffix || env.DEFAULT_OWN_ACCOUNT_SUFFIX || '83151';
+      const enhancedRaw = await enhanceWithWorkersAiIfNeeded(env, source, raw, ownSuffix, now);
+
+      const { result } = await updateLedger(env, ({ ledger }) => {
+        ledger.chargeSubscriptions(now);
+        const ingested = ledger.ingest(source, enhancedRaw, now);
+        // Keep the original OCR text in the stored event if AI structured JSON was used
+        const lastEv = ledger.data.events[ledger.data.events.length - 1];
+        if (lastEv && normOrig.text && ingested.status !== 'discarded_otp') {
+          lastEv.rawText = maskSensitiveText(normOrig.text.slice(0, 2000));
+        }
+        return { ledger, save: true, result: ingested };
+      });
       return jsonResponse({
         ok: true,
-        widget: widgetPayload(summary),
-        summary,
+        status: result.status,
+        reason: result.reason,
+        message: result.message,
+        transaction: result.transaction,
+        widget: widgetPayload(result.summary),
+        summary: result.summary,
       });
-    }
+    });
+  }
 
-    // 2. Shortcut / AppIntent Ingest endpoint (serialized to prevent 0.1s race condition)
-    if (url.pathname === '/api/ingest' || url.pathname === '/api/webhook/apple-pay') {
+  // 3. Full Ledger State Sync (GET / PUT) for the iPhone App
+  if (url.pathname === '/api/state') {
+    if (req.method === 'GET') {
+      // The App already holds this version: skip sending the whole ledger again.
+      const since = url.searchParams.get('since');
+      if (since && since === (await readVersion(env))) {
+        return jsonResponse({ ok: true, unchanged: true, version: since });
+      }
+      const { ledger, version } = await updateLedger(env, ({ ledger: l, dirty }) => {
+        const charged = l.chargeSubscriptions(now);
+        return { ledger: l, save: dirty || charged.length > 0, result: null };
+      });
+      return jsonResponse({ ok: true, data: ledger.data, summary: ledger.summary(now), version });
+    }
+    if (req.method === 'PUT' || req.method === 'POST') {
       return runSerialized(async () => {
-        const { source, raw } = await extractRawInput(req, url);
-        const ledger = await loadLedger(env);
-        ledger.chargeSubscriptions(now);
-        const ownSuffix = ledger.data.settings.ownAccountSuffix || env.DEFAULT_OWN_ACCOUNT_SUFFIX || '83151';
-        const enhancedRaw = await enhanceWithWorkersAiIfNeeded(env, source, raw, ownSuffix, now);
-        const result = ledger.ingest(source, enhancedRaw, now);
-        // Preserve original OCR text in the stored event if AI structured JSON was used
-        const normOrig = normalizeRawInput(raw);
-        if (normOrig.text && ledger.data.events.length > 0) {
-          const lastEv = ledger.data.events[ledger.data.events.length - 1];
-          lastEv.rawText = normOrig.text.slice(0, 2000);
+        const body = (await req.json()) as { data: LedgerData; replace?: boolean; ifVersion?: string | null };
+        // A full replace is built on one exact cloud copy; if the cloud moved on, the App must merge again first.
+        if (body.replace && body.ifVersion && body.ifVersion !== (await readVersion(env))) {
+          return jsonResponse({ ok: false, error: 'version changed' }, 409);
         }
-        await saveLedger(env, ledger, now);
-        return jsonResponse({
-          ok: true,
-          status: result.status,
-          reason: result.reason,
-          message: result.message,
-          transaction: result.transaction,
-          widget: widgetPayload(result.summary),
-          summary: result.summary,
+        const { ledger, version } = await updateLedger(env, (existing) => {
+          if (body.replace && body.ifVersion && body.ifVersion !== existing.version) {
+            throw new WriteConflictError('version changed');
+          }
+          const incoming = withoutRetroactiveCharges(body.data, existing.ledger.data, now);
+          // Only an explicit replace may empty the cloud; a blank phone just gets the cloud copy merged in.
+          const next = body.replace ? incoming : mergeLedgerData(incoming, existing.ledger.data).merged;
+          return { ledger: new MemoryLedger(next), save: true, result: null };
         });
+        return jsonResponse({ ok: true, data: ledger.data, summary: ledger.summary(now), version });
       });
     }
+  }
 
-    // 3. Full Ledger State Sync (GET / PUT) for the iPhone App
-    if (url.pathname === '/api/state') {
-      if (req.method === 'GET') {
-        const ledger = await loadLedger(env);
-        const charged = ledger.chargeSubscriptions(now);
-        if (charged.length > 0) {
-          await saveLedger(env, ledger, now);
-        }
-        return jsonResponse({ ok: true, data: ledger.data, summary: ledger.summary(now) });
-      }
-      if (req.method === 'PUT' || req.method === 'POST') {
-        return runSerialized(async () => {
-          const body = (await req.json()) as { data: LedgerData; replace?: boolean };
-          const existing = await loadLedger(env);
-          const existingSubIds = new Set((existing.data.subscriptions ?? []).map((s) => s.id));
-          const today = taipeiDate(now);
-          const ym = today.slice(0, 7);
-          const [y, m] = ym.split('-').map(Number);
+  return jsonResponse({ ok: false, error: 'Not found' }, 404);
+}
 
-          // Prevent newly added subscriptions whose billingDay already passed this month
-          // from retroactively deducting the current month's balance.
-          if (Array.isArray(body.data?.subscriptions)) {
-            body.data.subscriptions = body.data.subscriptions.map((s) => {
-              if (!existingSubIds.has(s.id) && s.lastChargedMonth === null) {
-                const dueThisMonth = clampedDate(y, m, s.billingDay);
-                if (dueThisMonth <= today) {
-                  return { ...s, lastChargedMonth: ym };
-                }
-              }
-              return s;
-            });
-          }
+/**
+ * Prevent newly added subscriptions whose billingDay already passed this month
+ * from retroactively deducting the current month's balance.
+ */
+function withoutRetroactiveCharges(data: LedgerData, existing: LedgerData, now: string): LedgerData {
+  if (!Array.isArray(data?.subscriptions)) return data;
+  const known = new Set((existing.subscriptions ?? []).map((s) => s.id));
+  const today = taipeiDate(now);
+  const ym = today.slice(0, 7);
+  const [y, m] = ym.split('-').map(Number);
+  return {
+    ...data,
+    subscriptions: data.subscriptions.map((s) =>
+      !known.has(s.id) && s.lastChargedMonth === null && clampedDate(y, m, s.billingDay) <= today
+        ? { ...s, lastChargedMonth: ym }
+        : s,
+    ),
+  };
+}
 
-          if (body.replace || (body.data.transactions.length === 0 && body.data.events.length === 0)) {
-            const ledger = new MemoryLedger(body.data);
-            await saveLedger(env, ledger, now);
-            return jsonResponse({ ok: true, data: ledger.data, summary: ledger.summary(now) });
-          }
-          const { merged } = mergeLedgerData(body.data, existing.data);
-          const ledger = new MemoryLedger(merged);
-          await saveLedger(env, ledger, now);
-          return jsonResponse({ ok: true, data: ledger.data, summary: ledger.summary(now) });
-        });
-      }
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    try {
+      return await handleRequest(req, env);
+    } catch (err) {
+      if (err instanceof WriteConflictError) return jsonResponse({ ok: false, error: err.message }, 409);
+      if (err instanceof CorruptLedgerError) return jsonResponse({ ok: false, error: err.message }, 500);
+      throw err;
     }
-
-    return jsonResponse({ ok: false, error: 'Not found' }, 404);
   },
 };

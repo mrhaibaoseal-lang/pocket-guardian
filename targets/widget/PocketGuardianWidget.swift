@@ -251,14 +251,16 @@ struct QuickWidgetExpenseIntent: AppIntent {
                 PocketWidgetStorage.setAuthFailed(true)
                 PocketWidgetStorage.saveStatus("⚠️ 未記帳，請設定密語")
             } else if let decoded = try? JSONDecoder().decode(WidgetApiResponse.self, from: data),
-               let widget = decoded.widget {
+               decoded.ok, let widget = decoded.widget {
                 PocketWidgetStorage.setAuthFailed(false)
                 PocketWidgetStorage.savePayload(widget, statusText: "✓ \(merchant) -$\(amount)")
             } else {
-                _ = await PocketWidgetFetcher.fetchLatest(statusOverride: "✓ \(merchant) -$\(amount)")
+                // Anything but a confirmed entry must never look like a success.
+                PocketWidgetStorage.saveStatus("⚠️ 未記帳，雲端沒有回應成功")
             }
         } catch {
-            // Keep existing cache on network error
+            // The request may or may not have arrived (e.g. timeout), so ask for a check.
+            PocketWidgetStorage.saveStatus("⚠️ 連線失敗，請確認有沒有記到")
         }
 
         WidgetCenter.shared.reloadAllTimelines()

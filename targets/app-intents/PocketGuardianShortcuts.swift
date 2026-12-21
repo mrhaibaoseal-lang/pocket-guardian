@@ -419,7 +419,14 @@ struct IngestSnippetModel {
     }
 
     static func from(json: [String: Any], fallbackMessage: String) -> IngestSnippetModel {
-        let status = (json["status"] as? String) ?? "new_tx"
+        // The Worker says "merged" / "discarded_otp"; the views below use "merged_tx" / "ignored".
+        let serverStatus = (json["status"] as? String) ?? "new_tx"
+        let status: String
+        switch serverStatus {
+        case "merged": status = "merged_tx"
+        case "discarded_otp": status = "ignored"
+        default: status = serverStatus
+        }
         let widget = json["widget"] as? [String: Any]
         let todayLeft = widget?["todayLeft"] as? Int
         let battery = widget?["batteryPercent"] as? Int
@@ -490,7 +497,7 @@ struct IngestSnippetModel {
                 status: status,
                 badgeText: "未偵測到金額",
                 merchant: "畫面中無交易或轉帳金額",
-                category: "請在轉帳成功頁、存摺明細或通知觸發",
+                category: (json["reason"] as? String) ?? "請在轉帳成功頁、存摺明細或通知觸發",
                 amountText: "!",
                 isIncome: false,
                 todayLeft: todayLeft,

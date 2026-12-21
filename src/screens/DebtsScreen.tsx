@@ -310,9 +310,9 @@ export function DebtsScreen({ topInsetPadding = 54, bottomInsetPadding = 120 }: 
           </View>
         ) : null}
 
-        {d.settlements.length > 0 ? (
+        {d.settlements.some((st) => !st.voidedAt) ? (
           <View style={{ marginTop: 6 }}>
-            {d.settlements.map((st) => (
+            {d.settlements.filter((st) => !st.voidedAt).map((st) => (
               <Text key={st.id} style={s.recordMeta}>
                 {formatShortDate(st.settledAt)} {owedToMe ? '收回' : '還款'} ${st.amount.toLocaleString()}
                 {st.accountId === 'bank' ? ' · 玉山' : st.accountId === 'cash' ? ' · 現金' : ''}

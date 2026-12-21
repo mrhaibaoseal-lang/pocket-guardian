@@ -1069,6 +1069,15 @@ export function parseEvent(
       };
     }
 
+    if (!text.includes('金額異動') && (/再轉一筆/.test(text) || TRANSFER_HEADER_ANCHOR.test(text))) {
+      return {
+        ...p,
+        kind: 'unknown',
+        confidence: 'low',
+        reason: '轉帳畫面沒有拍到金額，請往上捲再拍，或手動記一筆',
+      };
+    }
+
     // If it was a multi-line screenshot or unrecognized screen, return a concise 1-line reason
     if (text.includes('\n') || source === 'transfer_page') {
       return {

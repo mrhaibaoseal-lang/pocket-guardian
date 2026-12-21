@@ -1,7 +1,7 @@
 # HANDOFF.md — 跨工具／跨模型交接紀錄
 
-> **最後更新時間**：2026-12-19 (UTC+8)
-> **最後更新 Agent**：Claude Code（Opus 5.5）— 漏帳修正（分支 claude/project-thread-ltent1，待合併＋Worker 部署）
+> **最後更新時間**：2026-12-22 (UTC+8)
+> **最後更新 Agent**：Claude Code（Opus 5.6）— 全 App 檢查修正（分支 claude/project-thread-m3mlvz，待合併＋帳本 Worker 部署）
 > **專案路徑**：`C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger`
 > **Git 分支與最新狀態**：`main`（已同步寫入主工作區並推送 `origin/main` 觸發 IPA 打包）
 > **Cloudflare Worker 線上版本**：`2600a816-b3f6-44b6-a35f-272b95862d8d`（2026-12-11，含漏帳修正）。更早：`https://pocket-guardian-api.mr-haibaoseal.workers.dev` (Version ID: `4cffd974-ab18-43bf-b6b4-09933f8f1385`，2026-11-22 部署，含 `4c0fdd1` 校正修正與 `e7c72a9` 手續費；前版可 Rollback ID: `e1c0f72e-03fd-498e-af07-849dab5ef446`)
@@ -9,6 +9,17 @@
 > - `C:\Users\mrhai\Downloads\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.cline\worktrees\40249\smart-ledger\PocketGuardian-SideStore.ipa`
+
+---
+
+## 2026-12-22：全 App 檢查後的修正（待合併＋部署）
+
+- **要做的兩件事**：① 合併 PR → 打包 IPA；② 在 `cloudflare-worker/` 執行 `wrangler deploy`（不會自動部署）。先後都可以，新舊版互相相容。跨年日期要兩邊都更新，**趕在 2027-01-01 前**。助理 Worker 用同一份 `core/`，合併後會自動部署。
+- **核心（`core/`）**：沒年份的日期若落在未來就算去年；$2,026 舊補丁只套用到 2026-11-10 以前；合併時手機會拿到雲端補上的店名／來源（在手機拆開的不受影響）；刪除還款會恢復欠款（結清紀錄標 `voidedAt`，不刪，因為合併時以結清筆數多的為準）；自動入帳的固定扣款遇到通知併成一筆；超支顯示負數；罵醒我改用預算算每日額度；驗證碼原文清掉、帳號只留末五碼；轉帳畫面沒拍到金額會明講。
+- **帳本 Worker**：寫入改成「讀到的版本沒變才寫，變了就重讀重做」（版本＝`updated_at`）；JSON 壞掉回 500、不再用空帳本覆蓋；`GET /api/state?since=<版本>` 沒變動只回 `unchanged`；`PUT` 的 `replace` 可帶 `ifVersion`，版本不同回 409；空白手機的一般上傳不會再清空雲端。
+- **App（`useLedger.tsx`）**：所有修改都從 `dataRef.current` 開始（修 AA 拆帳連續寫入互蓋）；`POCKET_GUARDIAN_CLOUD_LINKED_V1` 記錄這支手機有沒有和雲端合併過，沒有之前不上傳、第一次合併以雲端設定為底；換日重算；回收桶超過 7 天自動永久刪除。
+- **Swift**：捷徑把 Worker 的 `merged`／`discarded_otp` 對應到正確的橫幅；小工具記帳只有雲端確認才顯示成功。**Swift 沒有在本機編譯，要看 CI。**
+- **驗證**：`tsc`、`vitest`（App 98 項、助理 24 項）通過；用網頁版搭配真的 Worker 程式跑過 AA 離線、重裝、午夜、超支。沒有 iPhone 實機驗證。
 
 ---
 

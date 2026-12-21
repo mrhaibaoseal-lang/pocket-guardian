@@ -49,6 +49,9 @@ const PENDING_PUSH_KEY = 'POCKET_GUARDIAN_PENDING_PUSH_V1';
 const PURGED_KEY = 'POCKET_GUARDIAN_PURGED_IDS_V1';
 // ImbrokeAF 助理 Worker 的網址（不是密語），重裝後只要再填 App 密語。
 const DEFAULT_ASSISTANT_URL = 'https://imbroke-assistant.mr-haibaoseal.workers.dev';
+// '1' = this phone has merged with the cloud ledger at least once; '0' = fresh install, not yet.
+// Until then nothing is uploaded: blank settings here mean "not loaded yet", not "cleared".
+const CLOUD_LINKED_KEY = 'POCKET_GUARDIAN_CLOUD_LINKED_V1';
 const CLOUD_TIMEOUT_MS = 15000;
 const PUSH_FAIL_NOTICE_AFTER = 3;
 
@@ -225,6 +228,10 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const pushGenRef = useRef<number>(0);
   const pushChainRef = useRef<Promise<void>>(Promise.resolve());
   const pushFailStreakRef = useRef<number>(0);
+  const linkedRef = useRef<boolean>(false);
+  /** Cloud version already merged into this phone, and the Taipei day of that download. */
+  const cloudSeenRef = useRef<{ version: string; day: string } | null>(null);
+  const [dayKey, setDayKey] = useState<string>(() => taipeiDate(new Date()));
   const purgedRef = useRef<{ tx: string[]; ev: string[] }>({ tx: [], ev: [] });
 
   const savePurged = useCallback((next: { tx: string[]; ev: string[] }) => {
@@ -241,8 +248,15 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     return {
       ...cloud,
       transactions: cloud.transactions.filter((t) => !txSet.has(t.id)),
-      events: cloud.events.filter((e) => !evSet.has(e.id)),
+      // An event left behind by a purged transaction would make the sanitizer rebuild that transaction.
+      events: cloud.events.filter((e) => !evSet.has(e.id) && !(e.transactionId && txSet.has(e.transactionId))),
     };
+  }, []);
+
+  const markLinked = useCallback(() => {
+    if (linkedRef.current) return;
+    linkedRef.current = true;
+    AsyncStorage.setItem(CLOUD_LINKED_KEY, '1').catch(() => undefined);
   }, []);
 
   const setLastToast = useCallback((msg: string | null) => {
@@ -257,9 +271,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   /** One PUT to /api/state; resolves true only when the Worker confirms `ok: true`. */
-  const putStateToCloud = useCallback(async (payload: LedgerData, replace: boolean): Promise<boolean> => {
+  const putStateToCloud = useCallback(async (payload: LedgerData, replace: boolean, ifVersion?: string): Promise<boolean> => {
     const baseUrl = metaRef.current.workerUrl.replace(/\/+$/, '');
-    if (!baseUrl) return false;
+    if (!baseUrl || !linkedRef.current) return false;
     try {
       const res = await fetchWithTimeout(`${baseUrl}/api/state`, {
         method: 'PUT',
@@ -267,7 +281,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           'Content-Type': 'application/json',
           ...(metaRef.current.ingestToken ? { 'X-Ingest-Token': metaRef.current.ingestToken } : {}),
         },
-        body: JSON.stringify(replace ? { data: payload, replace: true } : { data: payload }),
+        // ifVersion: refuse the full overwrite if a shortcut wrote to the cloud after we read it.
+        body: JSON.stringify(replace ? { data: payload, replace: true, ifVersion } : { data: payload }),
       });
       if (!res.ok) return false;
       const json = (await res.json()) as { ok?: boolean };
@@ -282,12 +297,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
    * A failed upload leaves the pending flag set; the next cloud sync retries it.
    */
   const pushStateToCloudSilent = useCallback(
-    (payload: LedgerData, replace = false): Promise<boolean> => {
+    (payload: LedgerData, replace = false, ifVersion?: string): Promise<boolean> => {
       const gen = ++pushGenRef.current;
       markPendingPush(true);
       inFlightPushCountRef.current += 1;
       const run = pushChainRef.current.then(async () => {
-        const ok = await putStateToCloud(payload, replace);
+        const ok = await putStateToCloud(payload, replace, ifVersion);
         if (ok) {
           pushFailStreakRef.current = 0;
           // The cloud copy (which the widget reads) is now current: redraw the widgets right away.
@@ -321,11 +336,23 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         const baseUrl = metaRef.current.workerUrl.replace(/\/+$/, '');
         if (!baseUrl) return;
         const seqBeforeFetch = localMutationSeqRef.current;
-        const res = await fetchWithTimeout(`${baseUrl}/api/state`, {
+        // Background checks ask "anything newer?" first. The first one each day always downloads, because
+        // that request is what makes the Worker post the day's automatic subscriptions.
+        const seen = cloudSeenRef.current;
+        const today = taipeiDate(new Date());
+        const since =
+          silent && !pendingPushRef.current && seen?.day === today ? `?since=${encodeURIComponent(seen.version)}` : '';
+        const res = await fetchWithTimeout(`${baseUrl}/api/state${since}`, {
           headers: metaRef.current.ingestToken ? { 'X-Ingest-Token': metaRef.current.ingestToken } : {},
         });
         if (!res.ok) throw new CloudSyncError(res.status === 401 ? 'auth' : 'http', res.status);
-        const json = (await res.json()) as { ok?: boolean; data?: LedgerData };
+        const json = (await res.json()) as {
+          ok?: boolean;
+          data?: LedgerData;
+          version?: string;
+          unchanged?: boolean;
+        };
+        if (json.ok && json.unchanged) return;
         // If user edited/deleted anything locally while GET was in flight, discard stale GET snapshot
         if (silent && (localMutationSeqRef.current !== seqBeforeFetch || inFlightPushCountRef.current > 0)) {
           return;
@@ -334,7 +361,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         // The widget reads the same cloud copy: redraw it now that the app has confirmed it is reachable.
         reloadWidgets();
         {
-          const { merged, newlySyncedTxs } = mergeLedgerData(dataRef.current, withoutPurged(json.data));
+          const { merged, newlySyncedTxs } = mergeLedgerData(dataRef.current, withoutPurged(json.data), {
+            adoptCloud: !linkedRef.current,
+          });
+          markLinked();
+          cloudSeenRef.current = json.version ? { version: json.version, day: today } : null;
           const mergedJson = JSON.stringify(merged);
           const currentJson = JSON.stringify(dataRef.current);
           if (mergedJson !== currentJson) {
@@ -346,7 +377,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             // An earlier upload never got confirmed, so the cloud copy is behind this phone.
             // `merged` already holds everything the cloud had plus the local edits; make it the cloud copy.
             const purgedAtPush = purgedRef.current;
-            const ok = await pushStateToCloudSilent(merged, true);
+            const ok = await pushStateToCloudSilent(merged, true, json.version);
             if (ok && purgedRef.current === purgedAtPush) savePurged({ tx: [], ev: [] });
             if (!silent) {
               setLastToast(
@@ -376,7 +407,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [pushStateToCloudSilent, savePurged, setLastToast, withoutPurged],
+    [markLinked, pushStateToCloudSilent, savePurged, setLastToast, withoutPurged],
   );
 
   useEffect(() => {
@@ -400,12 +431,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     (async () => {
       try {
-        const [savedData, savedMeta, savedPending, savedPurged] = await Promise.all([
+        const [savedData, savedMeta, savedPending, savedPurged, savedLinked] = await Promise.all([
           AsyncStorage.getItem(STORAGE_KEY),
           AsyncStorage.getItem(META_KEY),
           AsyncStorage.getItem(PENDING_PUSH_KEY),
           AsyncStorage.getItem(PURGED_KEY),
+          AsyncStorage.getItem(CLOUD_LINKED_KEY),
         ]);
+        // Phones that already had a ledger before this flag existed have been syncing all along.
+        linkedRef.current = savedLinked === '1' || (savedLinked === null && savedData !== null);
+        AsyncStorage.setItem(CLOUD_LINKED_KEY, linkedRef.current ? '1' : '0').catch(() => undefined);
         if (savedPurged) {
           try {
             const parsedPurged = JSON.parse(savedPurged) as { tx?: string[]; ev?: string[] };
@@ -450,11 +485,13 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') setDayKey(taipeiDate(new Date()));
       if (nextState === 'active' && hydratedRef.current) {
         pullAndMergeFromCloud(true).catch(() => undefined);
       }
     });
     const timer = setInterval(() => {
+      if (AppState.currentState === 'active') setDayKey(taipeiDate(new Date()));
       if (AppState.currentState === 'active' && hydratedRef.current) {
         pullAndMergeFromCloud(true).catch(() => undefined);
       }
@@ -511,11 +548,21 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         ev: Array.from(new Set([...purgedRef.current.ev, ...goneEv])),
       });
       persist(after, { syncCloud: false });
+      // An upload already on its way does not contain this deletion, so it must not clear the flag.
+      pushGenRef.current += 1;
       markPendingPush(true);
       pullAndMergeFromCloud(true).catch(() => undefined);
     },
     [markPendingPush, persist, pullAndMergeFromCloud, savePurged],
   );
+
+  // 回收桶只保留 7 天：開 App 和換日時清掉過期的。
+  useEffect(() => {
+    if (!ready) return;
+    const before = dataRef.current;
+    const ledger = new MemoryLedger(before);
+    if (ledger.purgeExpiredTrash(new Date().toISOString()) > 0) purgeAndSync(before, ledger.data);
+  }, [ready, dayKey, purgeAndSync]);
 
   const triggerHaptic = useCallback((type: 'success' | 'warning' | 'light' = 'light') => {
     try {
@@ -529,7 +576,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
   const summary = useMemo(
     () => buildSummary(data.settings, data.transactions, data.subscriptions, new Date().toISOString()),
-    [data],
+    // dayKey: 「今天」的數字過了午夜就要重算，就算帳本沒變。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data, dayKey],
   );
 
   const lastUndoableTx = useMemo(
@@ -539,6 +588,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
   const ingestShortcut = useCallback(
     (source: EventSource | null, raw: RawInput, customTime?: string): IngestResult => {
+      const data = dataRef.current;
       const now = customTime ?? new Date().toISOString();
       const ledger = new MemoryLedger(data);
       const res = ledger.ingest(source, raw, now);
@@ -548,7 +598,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       triggerHaptic(res.status === 'discarded_otp' ? 'warning' : 'success');
       return res;
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const addQuickExpense = useCallback(
@@ -559,6 +609,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       merchant?: string,
       note?: string,
     ) => {
+      const data = dataRef.current;
       if (!Number.isFinite(amount) || amount <= 0) return;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
@@ -585,11 +636,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`✅ 已記 ${tx.merchant} $${tx.amount}`);
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const addIncome = useCallback(
     (amount: number, accountId: AccountId, note: string) => {
+      const data = dataRef.current;
       if (!Number.isFinite(amount) || amount <= 0) return;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
@@ -601,11 +653,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`💰 已入帳 ${tx.merchant} +$${tx.amount}`);
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const addAtmTransfer = useCallback(
     (direction: 'withdraw' | 'deposit', amount: number, fee: number) => {
+      const data = dataRef.current;
       if (!Number.isFinite(amount) || amount <= 0) return;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
@@ -620,11 +673,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       );
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const reconcileAccount = useCallback(
     (accountId: AccountId, actual: number, affectsBudget: boolean) => {
+      const data = dataRef.current;
       if (!Number.isFinite(actual) || actual < 0) return;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
@@ -642,11 +696,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       }
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const splitMergedTx = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
       if (ledger.split(id, now)) {
@@ -655,11 +710,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         triggerHaptic('warning');
       }
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const toggleAdvanceTx = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       const ledger = new MemoryLedger(data);
       const target = ledger.data.transactions.find((t) => t.id === id);
       if (!target) return;
@@ -668,11 +724,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(!target.isAdvance ? '🤝 已標記為「代墊款（待收款）」，不計入花費' : '↩️ 已恢復計入一般花費');
       triggerHaptic('light');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const updateTxCategory = useCallback(
     (id: string, category: string) => {
+      const data = dataRef.current;
       const ledger = new MemoryLedger(data);
       const target = ledger.data.transactions.find((t) => t.id === id);
       if (!target) return;
@@ -680,26 +737,29 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       persist(ledger.data);
       triggerHaptic('light');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const softDeleteTx = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
+      const reopened = ledger.debts.some((d) => d.settlements.some((s) => s.linkedTxId === id && !s.voidedAt));
       const removed = ledger.remove(id, now);
       persist(ledger.data);
       if (lastUndoableId === id) setLastUndoableId(null);
       if (removed) {
-        setLastToast(`🗑️ 已撤銷「${removed.merchant ?? removed.category ?? '交易'} $${removed.amount}」（保留於 7 天回收桶）`);
+        setLastToast(`🗑️ 已撤銷「${removed.merchant ?? removed.category ?? '交易'} $${removed.amount}」${reopened ? '，欠款已恢復' : ''}（保留於 7 天回收桶）`);
       }
       triggerHaptic('warning');
     },
-    [data, lastUndoableId, persist, triggerHaptic],
+    [lastUndoableId, persist, triggerHaptic],
   );
 
   const restoreTx = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       const ledger = new MemoryLedger(data);
       const restored = ledger.restore(id);
       persist(ledger.data);
@@ -708,11 +768,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       }
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const hardDeleteTx = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       const ledger = new MemoryLedger(data);
       const removed = ledger.hardDelete(id);
       if (!removed) return;
@@ -721,10 +782,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`🗑️ 已永久刪除「${removed.merchant ?? removed.category ?? '交易'} $${removed.amount}」`);
       triggerHaptic('warning');
     },
-    [data, lastUndoableId, persist, purgeAndSync, setLastToast, triggerHaptic],
+    [lastUndoableId, persist, purgeAndSync, setLastToast, triggerHaptic],
   );
 
   const emptyTrash = useCallback(() => {
+    const data = dataRef.current;
     const ledger = new MemoryLedger(data);
     const count = ledger.emptyTrash();
     if (count <= 0) return;
@@ -734,7 +796,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     purgeAndSync(data, ledger.data);
     setLastToast(`🗑️ 已一鍵清空回收桶（永久刪除 ${count} 筆紀錄）`);
     triggerHaptic('warning');
-  }, [data, lastUndoableId, persist, purgeAndSync, setLastToast, triggerHaptic]);
+  }, [lastUndoableId, persist, purgeAndSync, setLastToast, triggerHaptic]);
 
   const runScold = useCallback(
     (item: string, price: number, mode: ScoldMode): ScoldResult => {
@@ -745,6 +807,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
   const recordResistedImpulse = useCallback(
     (item: string, price: number) => {
+      const data = dataRef.current;
       if (!Number.isFinite(price) || price <= 0) return;
       const next: LedgerData = {
         ...data,
@@ -757,10 +820,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`😤 太強了！忍住沒買「${item || '衝動商品'}」，榮譽榜累積省下 $${next.settings.resistedImpulseTotal}！`);
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const settleEveningPiggy = useCallback(() => {
+    const data = dataRef.current;
     const today = taipeiDate(new Date());
     if (data.settings.lastSettledDate === today) {
       setLastToast('🌙 今天已經結算過囉！明天再來累積省錢小金庫');
@@ -782,10 +846,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     persist(next);
     setLastToast(`🎉 今日結算完成！成功把沒花完的 $${savedToday} 存入「🐷 省錢成就小金庫」！`);
     triggerHaptic('success');
-  }, [data, persist, summary.safe.todayLeft, triggerHaptic]);
+  }, [persist, summary.safe.todayLeft, triggerHaptic]);
 
   const addSubscription = useCallback(
     (name: string, amount: number, billingDay: number, autoPost: boolean) => {
+      const data = dataRef.current;
       if (!name.trim() || amount <= 0) return;
       const cleanDay = Math.min(31, Math.max(1, Math.round(billingDay)));
       const today = taipeiDate(new Date());
@@ -810,11 +875,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`👻 已新增固定扣款預留：每月 ${sub.billingDay} 號 ${sub.name} $${sub.amount}`);
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const toggleSubscription = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       persist(
         {
           ...data,
@@ -823,11 +889,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       );
       triggerHaptic('light');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const deleteSubscription = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       persist(
         {
           ...data,
@@ -837,11 +904,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast('🗑️ 已刪除固定扣款預留');
       triggerHaptic('warning');
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [persist, setLastToast, triggerHaptic],
   );
 
   const addPayee = useCallback(
     (bankCode: string, accountSuffix: string, displayName: string, defaultCategory: string) => {
+      const data = dataRef.current;
       if (!accountSuffix.trim() || !displayName.trim()) return;
       const payee: Payee = {
         id: uuid(),
@@ -859,15 +927,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`👤 已記住常用轉帳對象：${payee.displayName} (****${payee.accountSuffix})`);
       triggerHaptic('success');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const deletePayee = useCallback(
     (id: string) => {
+      const data = dataRef.current;
       persist({ ...data, payees: data.payees.filter((p) => p.id !== id) });
       triggerHaptic('warning');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const addDebt = useCallback(
@@ -881,6 +950,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       dueDate?: string | null;
       syncAccountId?: AccountId | null;
     }) => {
+      const data = dataRef.current;
       if (!Number.isFinite(input.amount) || input.amount <= 0) return;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
@@ -908,11 +978,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`🤝 已紀錄「${dirLabel} $${rec.originalAmount}」· ${rec.title}${acctLabel}`);
       triggerHaptic('success');
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [persist, setLastToast, triggerHaptic],
   );
 
   const settleDebt = useCallback(
     (debtId: string, amount: number, accountId: AccountId | null, note?: string | null) => {
+      const data = dataRef.current;
       if (!Number.isFinite(amount) || amount <= 0) return;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
@@ -933,11 +1004,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`${fullOrPart}：${res.debt.personName} · ${res.debt.title}${acctTag}`);
       triggerHaptic('success');
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [persist, setLastToast, triggerHaptic],
   );
 
   const netPersonDebts = useCallback(
     (personName: string) => {
+      const data = dataRef.current;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
       const res = ledger.netPersonDebts(personName, now);
@@ -949,11 +1021,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`⚡ 已將「${personName}」雙向欠款自動互抵 $${res.offsetAmount}（共沖銷 ${res.affectedCount} 筆）！`);
       triggerHaptic('success');
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [persist, setLastToast, triggerHaptic],
   );
 
   const convertTxToDebtSplit = useCallback(
     (txId: string, splits: Array<{ personName: string; amount: number; accountSuffix?: string | null }>) => {
+      const data = dataRef.current;
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
       const created = ledger.convertTxToDebtSplit(txId, splits, now);
@@ -965,11 +1038,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       );
       triggerHaptic('success');
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [persist, setLastToast, triggerHaptic],
   );
 
   const deleteDebt = useCallback(
     (debtId: string) => {
+      const data = dataRef.current;
       const ledger = new MemoryLedger(data);
       if (ledger.deleteDebt(debtId)) {
         persist(ledger.data);
@@ -977,16 +1051,17 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         triggerHaptic('warning');
       }
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [persist, setLastToast, triggerHaptic],
   );
 
   const updateSettings = useCallback(
     (patch: Partial<Settings>) => {
+      const data = dataRef.current;
       persist({ ...data, settings: { ...data.settings, ...patch } });
       setLastToast('⚙️ 設定已儲存並即時重算安全額度');
       triggerHaptic('light');
     },
-    [data, persist, triggerHaptic],
+    [persist, triggerHaptic],
   );
 
   const updateMeta = useCallback((patch: Partial<AppMeta>) => {
@@ -1005,15 +1080,18 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const pushToCloud = useCallback(async () => {
     // Merge in what the cloud has first, so a backup never wipes shortcut entries the phone hasn't pulled.
     let payload = dataRef.current;
+    let version: string | undefined;
     try {
       const baseUrl = metaRef.current.workerUrl.replace(/\/+$/, '');
       const res = await fetchWithTimeout(`${baseUrl}/api/state`, {
         headers: metaRef.current.ingestToken ? { 'X-Ingest-Token': metaRef.current.ingestToken } : {},
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as { ok?: boolean; data?: LedgerData };
+      const json = (await res.json()) as { ok?: boolean; data?: LedgerData; version?: string };
       if (!json.ok || !json.data) throw new Error('bad state');
-      payload = mergeLedgerData(dataRef.current, withoutPurged(json.data)).merged;
+      payload = mergeLedgerData(dataRef.current, withoutPurged(json.data), { adoptCloud: !linkedRef.current }).merged;
+      version = json.version;
+      markLinked();
       dataRef.current = payload;
       setData(payload);
       AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload)).catch(() => undefined);
@@ -1023,7 +1101,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     const purgedAtPush = purgedRef.current;
-    const ok = await pushStateToCloudSilent(payload, true);
+    const ok = await pushStateToCloudSilent(payload, true, version);
     if (ok && purgedRef.current === purgedAtPush) savePurged({ tx: [], ev: [] });
     if (ok) {
       setLastToast('☁️ 已將本機帳本備份至 Cloudflare D1');
@@ -1032,16 +1110,18 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast('⚠️ 備份到雲端失敗，連上後會自動補傳');
       triggerHaptic('warning');
     }
-  }, [pushStateToCloudSilent, savePurged, setLastToast, triggerHaptic, withoutPurged]);
+  }, [markLinked, pushStateToCloudSilent, savePurged, setLastToast, triggerHaptic, withoutPurged]);
 
   const resetDemoData = useCallback(() => {
     const fresh = createInitialDemoLedger();
     savePurged({ tx: [], ev: [] });
+    cloudSeenRef.current = null;
+    markLinked();
     persist(fresh, { replaceCloud: true });
     setLastUndoableId(null);
     setLastToast('🧹 已將所有帳目與設定歸零');
     triggerHaptic('warning');
-  }, [persist, savePurged, setLastToast, triggerHaptic]);
+  }, [markLinked, persist, savePurged, setLastToast, triggerHaptic]);
 
 
   // ───────── AI 助理待確認收件匣（第 2 期）─────────
@@ -1173,6 +1253,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
   const deleteInboxEvent = useCallback(
     (eventId: string) => {
+      const data = dataRef.current;
       const next: LedgerData = {
         ...data,
         events: data.events.filter((e) => e.id !== eventId),
@@ -1181,11 +1262,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast('🗑️ 已從收件匣移除該筆紀錄');
       triggerHaptic('light');
     },
-    [data, persist, purgeAndSync, setLastToast, triggerHaptic],
+    [persist, purgeAndSync, setLastToast, triggerHaptic],
   );
 
   const resolveInboxEvent = useCallback(
     (eventId: string, amount: number, merchant?: string) => {
+      const data = dataRef.current;
       if (!Number.isFinite(amount) || amount <= 0) return;
       const ev = data.events.find((e) => e.id === eventId);
       const now = new Date().toISOString();
@@ -1222,7 +1304,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastToast(`✅ 已從收件匣補記 ${tx.merchant} $${tx.amount}`);
       triggerHaptic('success');
     },
-    [data, persist, setLastToast, triggerHaptic],
+    [persist, setLastToast, triggerHaptic],
   );
 
   const value = useMemo<LedgerContextValue>(

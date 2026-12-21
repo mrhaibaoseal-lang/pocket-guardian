@@ -15,6 +15,7 @@ import { guessSource, maskSensitiveText, normalizeRawInput, normalizeText, parse
 import type { RawInput } from './parsers';
 import { buildSummary, confirmationText } from './summary';
 import type { DashboardSummary } from './summary';
+import { diffDays, taipeiDate } from './time';
 import { DEFAULT_SETTINGS } from './types';
 import type {
   AccountId,
@@ -122,6 +123,10 @@ export function messageFor(decision: IngestDecision, tx: Transaction | null, sum
   return confirmationText(prefix, summary);
 }
 
+/** The $2026 date-as-amount misreads all happened before this; a real $2,026 transfer after it is kept. */
+const YEAR_MISREAD_FIXED_AT = Date.parse('2026-11-10T00:00:00.000Z');
+const beforeYearFix = (iso: string) => Date.parse(iso) < YEAR_MISREAD_FIXED_AT;
+
 /**
  * Self-healing sanitizer: repairs or removes corrupted historical transactions/events
  * caused by earlier OCR digit concatenation (> 10,000,000), lock-screen clock time (10:29 -> $1029),
@@ -136,7 +141,7 @@ export function sanitizeLedgerData(data: LedgerData): LedgerData {
   for (const tx of data.transactions ?? []) {
     // Never let a soft-deleted transaction hold an idempotencyKey that blocks new scans
     if (tx.deletedAt) {
-      if (tx.amount === 2026 && tx.method === 'bank_transfer' && tx.merchant === '轉帳') {
+      if (tx.amount === 2026 && tx.method === 'bank_transfer' && tx.merchant === '轉帳' && beforeYearFix(tx.createdAt)) {
         continue;
       }
       repairedTxs.push({ ...tx, idempotencyKey: null });
@@ -152,7 +157,7 @@ export function sanitizeLedgerData(data: LedgerData): LedgerData {
     if (
       tx.id === 'b169f5c1-1aae-49b8-b64f-480b75440002' ||
       tx.id === 'e7441264-5368-4c75-8edf-b5f045b20002' ||
-      (tx.amount === 2026 && tx.method === 'bank_transfer' && tx.merchant === '轉帳')
+      (tx.amount === 2026 && tx.method === 'bank_transfer' && tx.merchant === '轉帳' && beforeYearFix(tx.createdAt))
     ) {
       // Soft-delete the old transaction ID so already-installed Apps hide it via ct.deletedAt
       repairedTxs.push({
@@ -243,13 +248,18 @@ export function sanitizeLedgerData(data: LedgerData): LedgerData {
       const key = idempotencyKeyFor(ev.parsed);
       if (key && seenTransferKeys.has(key)) continue;
       if (key) seenTransferKeys.add(key);
-      const label = ev.parsed.payeeSuffix ? `轉帳給 ****${ev.parsed.payeeSuffix}` : '轉帳';
+      const incoming = ev.parsed.kind === 'transfer_in';
+      const label = incoming
+        ? ev.parsed.merchant ?? '轉帳收入'
+        : ev.parsed.payeeSuffix
+        ? `轉帳給 ****${ev.parsed.payeeSuffix}`
+        : '轉帳';
       repairedTxs.push({
         id: ev.transactionId,
         amount: ev.parsed.amount,
-        type: 'expense',
+        type: incoming ? 'income' : 'expense',
         method: 'bank_transfer',
-        category: '轉帳',
+        category: incoming ? '轉帳收入' : '轉帳',
         merchant: label,
         note: null,
         accountId: 'bank',
@@ -272,14 +282,18 @@ export function sanitizeLedgerData(data: LedgerData): LedgerData {
   }
 
   const repairedEvents: StoredEvent[] = [];
-  for (const ev of data.events ?? []) {
+  for (const rawEv of data.events ?? []) {
+    // One-time passwords are never kept, and account numbers only as their last 5 digits.
+    const safeText =
+      rawEv.status === 'discarded_otp' || !rawEv.rawText ? null : maskSensitiveText(rawEv.rawText);
+    const ev = safeText === rawEv.rawText ? rawEv : { ...rawEv, rawText: safeText };
     if (ev.parsed?.amount && (!Number.isFinite(ev.parsed.amount) || ev.parsed.amount > 10_000_000)) {
       continue;
     }
     if (ev.parsed?.amount === 1029 && ev.parsed?.merchant && /星期[一二三四五六日天]/.test(ev.parsed.merchant)) {
       continue;
     }
-    if (ev.parsed?.amount === 2026 && ev.parsed?.source === 'efingo' && !ev.parsed?.merchant) {
+    if (ev.parsed?.amount === 2026 && ev.parsed?.source === 'efingo' && !ev.parsed?.merchant && beforeYearFix(ev.receivedAt)) {
       continue;
     }
     // 5. Recover transfers that were falsely marked 'ignored' ("轉入自己帳戶（內部移轉，不計入支出）")
@@ -372,12 +386,79 @@ export function sanitizeLedgerData(data: LedgerData): LedgerData {
   };
 }
 
+/** True when a ledger holds nothing a user could have entered. */
+function hasNoRecords(d: LedgerData): boolean {
+  return (
+    d.transactions.length === 0 &&
+    d.events.length === 0 &&
+    d.subscriptions.length === 0 &&
+    d.payees.length === 0 &&
+    (d.debts?.length ?? 0) === 0
+  );
+}
+
+/** Cloud settings, overridden only by what was really filled in on this not-yet-linked phone. */
+function adoptSettings(cloud: Settings, local: Settings): Settings {
+  const untouched: Settings = {
+    ...DEFAULT_SETTINGS,
+    monthlyBudget: 0,
+    safetyFloor: 0,
+    hourlyWage: 0,
+    bentoPrice: 0,
+  };
+  const filledIn = Object.fromEntries(
+    Object.entries(local).filter(([k, v]) => v !== untouched[k as keyof Settings]),
+  ) as Partial<Settings>;
+  return { ...cloud, ...filledIn };
+}
+
+function unionById<T extends { id: string }>(cloud: T[], local: T[]): T[] {
+  const map = new Map(cloud.map((x) => [x.id, x]));
+  for (const x of local) map.set(x.id, x);
+  return [...map.values()];
+}
+
+/**
+ * The cloud paired a second notification into a transaction this phone still holds unpaired.
+ * Take the pairing (shop name, slots, fee split); the phone's own category / note edits stay.
+ */
+function takeCloudPairing(local: Transaction, cloud: Transaction, cloudTxs: Transaction[]): Partial<Transaction> {
+  if (local.id.startsWith('sub:')) {
+    return {
+      frontendSlot: local.frontendSlot ?? cloud.frontendSlot,
+      bankSlot: local.bankSlot ?? cloud.bankSlot,
+    };
+  }
+  // Splitting a pair on the phone locks it, so an unlocked local copy never undoes a split.
+  if (local.isLocked || !cloud.isLocked) return {};
+  const gap = local.amount - cloud.amount;
+  const feeBooked =
+    gap > 0 &&
+    cloudTxs.some((t) => !t.deletedAt && t.idempotencyKey === transferFeeKey(cloud.id) && t.amount === gap);
+  return {
+    method: cloud.method,
+    frontendSlot: cloud.frontendSlot,
+    bankSlot: cloud.bankSlot,
+    mergedMetadata: cloud.mergedMetadata,
+    occurredAt: cloud.occurredAt,
+    timeSource: cloud.timeSource,
+    idempotencyKey: cloud.idempotencyKey,
+    payeeId: local.payeeId ?? cloud.payeeId,
+    merchant: local.merchant ?? cloud.merchant,
+    category: local.category ?? cloud.category,
+    ...(feeBooked ? { amount: cloud.amount } : {}),
+  };
+}
+
 /**
  * Intelligently merge local App LedgerData with Cloud D1 LedgerData so that
  * Shortcut ingests on the Cloud automatically appear in the App without losing
  * local manual edits, settings, or debt records.
+ *
+ * `adoptCloud`: this phone has never synced with this cloud ledger (fresh install), so its
+ * empty settings / lists mean "not loaded yet", not "deleted".
  */
-export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
+export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData, opts: { adoptCloud?: boolean } = {}): {
   merged: LedgerData;
   newlySyncedTxs: Transaction[];
 } {
@@ -404,6 +485,7 @@ export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
         isLocked: existing.isLocked || ct.isLocked,
         isAdvance: existing.isAdvance,
         mergedMetadata: existing.mergedMetadata ?? ct.mergedMetadata,
+        ...takeCloudPairing(existing, ct, cloud.transactions),
       });
     } else if (ct.idempotencyKey && txByIdemKey.has(ct.idempotencyKey)) {
       continue;
@@ -426,13 +508,10 @@ export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
   }
 
   const isLocalFreshEmpty =
-    local.transactions.length === 0 &&
-    local.events.length === 0 &&
-    local.subscriptions.length === 0 &&
-    local.payees.length === 0 &&
-    (local.debts?.length ?? 0) === 0 &&
+    hasNoRecords(local) &&
     local.settings.openingBank === 0 &&
     local.settings.openingCash === 0;
+  const adopt = Boolean(opts.adoptCloud) && !isLocalFreshEmpty && !hasNoRecords(cloud);
 
   // Subscriptions & Payees are exclusively created/deleted in the App (`local`).
   // Only inherit from `cloud` when restoring into a brand-new empty local ledger;
@@ -442,6 +521,8 @@ export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
   );
   const mergedSubscriptions: Subscription[] = isLocalFreshEmpty
     ? [...(cloud.subscriptions ?? [])]
+    : adopt
+    ? unionById(cloud.subscriptions ?? [], local.subscriptions ?? [])
     : (local.subscriptions ?? []).map((ls) => {
         const cs = cloudSubMap.get(ls.id);
         if (!cs) return ls;
@@ -456,6 +537,8 @@ export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
 
   const mergedPayees: Payee[] = isLocalFreshEmpty
     ? [...(cloud.payees ?? [])]
+    : adopt
+    ? unionById(cloud.payees ?? [], local.payees ?? [])
     : [...(local.payees ?? [])];
 
   const cloudDebtMap = new Map<string, DebtRecord>(
@@ -463,6 +546,8 @@ export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
   );
   const mergedDebts: DebtRecord[] = isLocalFreshEmpty
     ? [...(cloud.debts ?? [])]
+    : adopt
+    ? unionById(cloud.debts ?? [], local.debts ?? [])
     : (local.debts ?? []).map((ld) => {
         const cd = cloudDebtMap.get(ld.id);
         if (!cd) return ld;
@@ -484,6 +569,8 @@ export function mergeLedgerData(localRaw: LedgerData, cloudRaw: LedgerData): {
         ...cs,
         ownAccountSuffix: cs.ownAccountSuffix || ls.ownAccountSuffix || '83151',
       }
+    : adopt
+    ? adoptSettings(cs, ls)
     : {
         ...cs,
         ...ls,
@@ -547,7 +634,7 @@ export class MemoryLedger {
         ) ?? null
       : null;
 
-    const decision = decideIngest({
+    let decision = decideIngest({
       event: { id: eventId, parsed, fingerprint, receivedAt: now },
       recentEvents,
       candidates,
@@ -557,6 +644,27 @@ export class MemoryLedger {
       newTransactionId: uuid(),
       now,
     });
+
+    // The bank / Wallet notification of a subscription that was already posted automatically.
+    if (decision.action === 'create' && parsed.kind === 'card_spend') {
+      const slot = parsed.source === 'wallet' ? 'frontendSlot' : 'bankSlot';
+      const posted = this.data.transactions.find(
+        (t) =>
+          t.id.startsWith('sub:') &&
+          !t.deletedAt &&
+          t[slot] === null &&
+          t.amount === parsed.amount &&
+          Math.abs(diffDays(taipeiDate(t.occurredAt), taipeiDate(parsed.occurredAt))) <= 3,
+      );
+      if (posted) {
+        decision = {
+          action: 'merge',
+          reason: `固定扣款「${posted.merchant ?? ''}」已自動入帳，合併為同一筆`,
+          transactionId: posted.id,
+          patch: slot === 'frontendSlot' ? { frontendSlot: 'apple_pay' } : { bankSlot: 'efingo_push' },
+        };
+      }
+    }
 
     let tx: Transaction | null = null;
     let debtAutoSettledNote = '';
@@ -699,11 +807,51 @@ export class MemoryLedger {
   }
 
   remove(id: string, now: string) {
-    return this.update(id, { deletedAt: now });
+    const removed = this.update(id, { deletedAt: now });
+    if (removed) this.setRepaymentVoided(id, now);
+    return removed;
   }
 
   restore(id: string) {
-    return this.update(id, { deletedAt: null });
+    const restored = this.update(id, { deletedAt: null });
+    if (restored) this.setRepaymentVoided(id, null);
+    return restored;
+  }
+
+  /**
+   * Deleting a repayment reopens the debt it paid; restoring it pays the debt again.
+   * The settlement stays in the list (flagged), because a sync keeps the copy with more settlements.
+   */
+  private setRepaymentVoided(txId: string, voidedAt: string | null): void {
+    this.data.debts = this.debts.map((d) => {
+      let remaining = d.remainingAmount;
+      let changed = false;
+      const settlements = d.settlements.map((s) => {
+        if (s.linkedTxId !== txId || Boolean(s.voidedAt) === Boolean(voidedAt)) return s;
+        // Paid some other way in the meantime: leave this repayment out.
+        if (!voidedAt && remaining < s.amount) return s;
+        remaining += voidedAt ? s.amount : -s.amount;
+        changed = true;
+        return { ...s, voidedAt };
+      });
+      if (!changed) return d;
+      const settled = remaining <= 0;
+      return {
+        ...d,
+        settlements,
+        remainingAmount: Math.max(0, remaining),
+        status: settled ? ('settled' as const) : ('open' as const),
+        settledAt: settled ? d.settledAt ?? new Date().toISOString() : null,
+      };
+    });
+  }
+
+  /** Permanently drop what has been in the trash for more than `days` days. */
+  purgeExpiredTrash(now: string, days = 7): number {
+    const cutoff = Date.parse(now) - days * 24 * 60 * 60 * 1000;
+    const expired = this.data.transactions.filter((t) => t.deletedAt && Date.parse(t.deletedAt) < cutoff);
+    for (const t of expired) this.hardDelete(t.id);
+    return expired.length;
   }
 
   hardDelete(id: string): Transaction | null {
