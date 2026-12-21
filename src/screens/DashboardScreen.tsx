@@ -82,8 +82,10 @@ export function DashboardScreen({
 
       {/* ---------- Hero: what's left this month ---------- */}
       <View style={s.heroCard}>
-        <Text style={s.heroLabel}>本月還能花</Text>
-        <AnimatedRollingNumber value={remaining} style={[s.heroAmount, overBudget && { color: c.negative }]} />
+        <Text style={s.heroLabel}>
+          {!overBudget ? '本月還能花' : settings.monthlyBudget > 0 ? '本月已超支' : '已低於安全底線'}
+        </Text>
+        <AnimatedRollingNumber value={Math.abs(remaining)} style={[s.heroAmount, overBudget && { color: c.negative }]} />
         <LiquidLightTube
           percent={spentPercent}
           height={6}
@@ -94,7 +96,7 @@ export function DashboardScreen({
           <Text style={s.heroMeta}>
             今天還能花{' '}
             <Text style={[s.heroMetaStrong, todayLeft < 0 && { color: c.negative }]}>
-              ${todayLeft.toLocaleString()}
+              {todayLeft < 0 ? '−' : ''}${Math.abs(todayLeft).toLocaleString()}
             </Text>
           </Text>
           <Pressable onPress={() => onNavigateTab('settings')} hitSlop={8}>

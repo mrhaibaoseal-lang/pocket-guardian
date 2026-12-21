@@ -104,6 +104,8 @@ export interface DebtSettlement {
   linkedTxId: string | null;
   note: string | null;
   settledAt: string; // ISO 8601
+  /** Set while the linked transaction is in the trash: this repayment no longer counts. */
+  voidedAt?: string | null;
 }
 
 export interface DebtRecord {
