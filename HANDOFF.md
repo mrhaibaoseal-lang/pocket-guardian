@@ -4,7 +4,7 @@
 > **最後更新 Agent**：Claude Code（Opus 5.6）— 全 App 檢查修正（分支 claude/project-thread-m3mlvz，待合併＋帳本 Worker 部署）
 > **專案路徑**：`C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger`
 > **Git 分支與最新狀態**：`main`（已同步寫入主工作區並推送 `origin/main` 觸發 IPA 打包）
-> **Cloudflare Worker 線上版本**：`2600a816-b3f6-44b6-a35f-272b95862d8d`（2026-12-11，含漏帳修正）。更早：`https://pocket-guardian-api.mr-haibaoseal.workers.dev` (Version ID: `4cffd974-ab18-43bf-b6b4-09933f8f1385`，2026-11-22 部署，含 `4c0fdd1` 校正修正與 `e7c72a9` 手續費；前版可 Rollback ID: `e1c0f72e-03fd-498e-af07-849dab5ef446`)
+> **Cloudflare Worker 線上版本**：`6d29b908-1c02-4412-9192-4f381c12bdca`（2026-12-22 部署，提交 9956a98，含 PR #11～#14）。前版可 Rollback ID：`2600a816-b3f6-44b6-a35f-272b95862d8d`（2026-12-11，含漏帳修正）。更早：`https://pocket-guardian-api.mr-haibaoseal.workers.dev` (Version ID: `4cffd974-ab18-43bf-b6b4-09933f8f1385`，2026-11-22 部署，含 `4c0fdd1` 校正修正與 `e7c72a9` 手續費；前版可 Rollback ID: `e1c0f72e-03fd-498e-af07-849dab5ef446`)
 > **最新無簽名 IPA 位置（v3.3.0+ 底部字卡上下滑動跟手關閉修復 ＋ 固定扣款預留刪除不復活／防當月回溯扣款版，GitHub Actions Run ID: 41202906351，11.10 MB）**：
 > - `C:\Users\mrhai\Downloads\PocketGuardian-SideStore.ipa`
 > - `C:\Users\mrhai\.gemini\antigravity\scratch\smart-ledger\PocketGuardian-SideStore.ipa`
@@ -25,11 +25,12 @@
 - 使用者決定：對帳查到的漏記和差額不用再按確認。App 讀收件匣時，`source=reconcile`＋銀行帳戶的直接入帳（`core/aiInbox.ts` `canAutoBook`），備註標「對帳自動補」，刪得掉。口頭記帳照舊要確認。
 - 前後一天已有同金額的帳（含已刪除、含 AI 補的）就不自動記，留在待確認。2026-12-22 18:30 前送來的也仍要手動確認（`AUTO_BOOK_SINCE`）。
 - 入帳發生在 App 打開時，不是在雲端；助理 Worker 對帳本仍然只讀。
-- 下一步：帳本 Worker 仍待 `wrangler deploy`（見下一節）。
+- 帳本 Worker 已於 2026-12-22 部署。2026-12-22 使用者的玉山實際餘額 793，帳本銀行也是 793，完全對上。
+- 下一步：等第一則真的「金額異動」推播，查 D1 的收訊紀錄看文字是否和推測一樣（使用者要先加捷徑自動化）。
 
 ---
 
-## 2026-12-22：玉山擋截圖 → 改用「帳戶金額異動」推播記轉帳（PR #12 已合併，帳本 Worker 待部署）
+## 2026-12-22：玉山擋截圖 → 改用「帳戶金額異動」推播記轉帳（PR #12 已合併，帳本 Worker 已部署）
 
 - **原因**：玉山 App 5.0.5 起，轉帳成功頁截圖只剩標題和按鈕，讀不到金額。玉山「帳務金額異動通知」推播當下就會跳，但鎖定畫面只有標題 `台幣帳戶金額異動～提台幣200元`，沒有摘要。
 - **要做的事**：① 合併 PR；② 在 `cloudflare-worker/` 執行 `wrangler deploy`（2026-12-22 查線上版本，**連 PR #11 都還沒部署**，這次一起上）；③ iPhone 捷徑新增自動化：收到玉山銀行通知、內容包含「金額異動」→「智慧入帳」，輸入選「通知」。
@@ -40,7 +41,7 @@
 
 ---
 
-## 2026-12-22：全 App 檢查後的修正（待合併＋部署）
+## 2026-12-22：全 App 檢查後的修正（已合併、已部署）
 
 - **要做的兩件事**：① 合併 PR → 打包 IPA；② 在 `cloudflare-worker/` 執行 `wrangler deploy`（不會自動部署）。先後都可以，新舊版互相相容。跨年日期要兩邊都更新，**趕在 2027-01-01 前**。助理 Worker 用同一份 `core/`，合併後會自動部署。
 - **核心（`core/`）**：沒年份的日期若落在未來就算去年；$2,026 舊補丁只套用到 2026-11-10 以前；合併時手機會拿到雲端補上的店名／來源（在手機拆開的不受影響）；刪除還款會恢復欠款（結清紀錄標 `voidedAt`，不刪，因為合併時以結清筆數多的為準）；自動入帳的固定扣款遇到通知併成一筆；超支顯示負數；罵醒我改用預算算每日額度；驗證碼原文清掉、帳號只留末五碼；轉帳畫面沒拍到金額會明講。
