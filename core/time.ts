@@ -8,6 +8,12 @@ export function taipeiDate(at: string | Date): string {
   return new Date(ms + TAIPEI_OFFSET_MS).toISOString().slice(0, 10);
 }
 
+/** Minutes since midnight in Asia/Taipei. */
+export function taipeiMinutes(at: string): number {
+  const d = new Date(Date.parse(at) + TAIPEI_OFFSET_MS);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
 /** YYYY-MM in Asia/Taipei. */
 export function taipeiMonth(at: string | Date): string {
   return taipeiDate(at).slice(0, 7);

@@ -248,6 +248,27 @@ describe('對帳', () => {
     expect(r.ledgerOnly.find((l) => l.amount === 55)!.maybePending).toBe(true);
     expect(r.ledgerOnly.find((l) => l.amount === 77)!.maybePending).toBe(false);
   });
+  it('海外刷卡、退刷、捷運：對上原本的刷卡並列出差額，不當成漏記', () => {
+    const at = (d: string) => `${d}T04:00:00.000Z`;
+    const cardTx = (amount: number, d: string, merchant: string | null = null) =>
+      bankTx({ amount, method: 'debit_card', occurredAt: at(d), merchant });
+    const txs = [
+      cardTx(240, '2026-12-15'), cardTx(95, '2026-12-15'), cardTx(348, '2026-12-18'), cardTx(263, '2026-12-19'),
+      cardTx(1, '2026-12-06', 'MT Taipei Rapid Transi'), cardTx(35, '2026-12-06'),
+    ];
+    const out = (date: string, amount: number, summary: string) => ({ date, direction: '轉出' as const, amount, summary });
+    const r = reconcile([
+      out('2026-12-14', 35, '全家便利'), out('2026-12-15', 60, '臺北大眾'),
+      out('2026-12-16', 1, 'DB 卡'), out('2026-12-16', 90, 'DB 卡'),
+      { date: '2026-12-16', direction: '轉入', amount: 1, summary: 'DB 卡' }, { date: '2026-12-16', direction: '轉入', amount: 90, summary: 'DB 卡' },
+      out('2026-12-17', 3, 'DB 卡'), out('2026-12-17', 229, 'DB 卡'), out('2026-12-17', 100, '連線銀行'),
+      out('2026-12-21', 4, 'DB 卡'), out('2026-12-21', 332, 'DB 卡'),
+      out('2026-12-22', 3, 'DB 卡'), out('2026-12-22', 250, 'DB 卡'),
+    ], txs);
+    expect(r.bankOnly.map((b) => b.amount)).toEqual([100]);
+    expect(r.ledgerOnly).toEqual([]);
+    expect(r.amountDiffs.map((d) => [d.ledgerAmount, d.bankAmount]).sort((a, b) => a[0] - b[0])).toEqual([[1, 60], [95, 0], [240, 232], [263, 253], [348, 336]]);
+  });
   it('同金額兩筆各對一筆；現金帳不參與；壞資料丟錯', () => {
     const txs = [bankTx({ amount: 20 }), bankTx({ amount: 20 }), tx({ amount: 20, accountId: 'cash' })];
     const rows = [{ date: '2026-12-05', direction: '轉出' as const, amount: 20 }, { date: '2026-12-05', direction: '轉出' as const, amount: 20 }, { date: '2026-12-05', direction: '轉出' as const, amount: 20 }];

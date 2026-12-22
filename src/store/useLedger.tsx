@@ -663,7 +663,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const now = new Date().toISOString();
       const ledger = new MemoryLedger(data);
       const created = createAtm({ transfer: uuid(), fee: uuid() }, direction, amount, fee, now);
-      created.forEach((t) => ledger.upsert(t));
+      ledger.addAtm(created, now);
       persist(ledger.data);
       setLastUndoableId(created[0].id);
       setLastToast(

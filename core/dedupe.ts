@@ -1,4 +1,5 @@
-import { minutesBetween } from './time';
+import { ACCOUNT_CHANGE_TITLE_ONLY } from './parsers';
+import { diffDays, minutesBetween, taipeiDate } from './time';
 import type {
   AccountId,
   EventSource,
@@ -174,6 +175,65 @@ function transferFeeGap(t: Transaction, p: ParsedEvent, candidates: Transaction[
   const knownFee = bankSide ? p.fee ?? 0 : linkedFee(t, candidates);
   if (knownFee > 0) return knownFee === gap ? gap : null;
   return TYPICAL_TRANSFER_FEES.includes(gap) ? gap : null;
+}
+
+/** ATM 跨行提款手續費. */
+const ATM_FEES = [0, 5];
+/** 刷卡請款最晚約 10 天後才入帳（遇到週末會更久）。 */
+const CARD_SETTLEMENT_MAX_DAYS = 10;
+
+function isAtmPair(atm: Transaction, dir: 'transfer_in' | 'transfer_out', amount: number, at: string): boolean {
+  if (atm.deletedAt || atm.type !== 'transfer' || minutesBetween(atm.occurredAt, at) > PAIR_WINDOW_MIN) return false;
+  return dir === 'transfer_in'
+    ? atm.toAccountId === 'bank' && atm.amount === amount
+    : atm.accountId === 'bank' && ATM_FEES.includes(amount - atm.amount);
+}
+
+/**
+ * A title-only 帳戶異動 push says how much moved but not why. Before booking it as a transfer,
+ * rule out an ATM record the user already made, and a late card settlement (phone was offline
+ * during the 13:00 batch), which looks identical to a transfer of the same amount.
+ */
+export function resolveAccountChange(p: ParsedEvent, transactions: Transaction[]): ParsedEvent {
+  if (p.reason !== ACCOUNT_CHANGE_TITLE_ONLY || !p.amount) return p;
+  if (p.kind !== 'transfer_in' && p.kind !== 'transfer_out') return p;
+  const { kind, amount } = p;
+  if (transactions.some((t) => isAtmPair(t, kind, amount, p.occurredAt))) {
+    return { ...p, kind: 'ignored', reason: '這筆是剛才記過的 ATM 存提款，已略過避免重複' };
+  }
+  if (kind === 'transfer_in') return p;
+  const day = taipeiDate(p.occurredAt);
+  const card = transactions.find((t) => {
+    if (t.deletedAt || t.type !== 'expense' || t.accountId !== 'bank' || t.amount !== amount) return false;
+    if (t.method !== 'debit_card' && t.method !== 'apple_pay') return false;
+    const age = diffDays(taipeiDate(t.occurredAt), day);
+    return age >= 1 && age <= CARD_SETTLEMENT_MAX_DAYS;
+  });
+  if (!card) return p;
+  return {
+    ...p,
+    kind: 'unknown',
+    confidence: 'low',
+    reason: `和 ${taipeiDate(card.occurredAt).slice(5)} 的刷卡同為 $${amount}，可能是刷卡請款，沒有自動記；是轉帳請手動補`,
+  };
+}
+
+/** The push arrived first and was booked as a transfer; the user then records the same money as an ATM transaction. */
+export function findAtmNotification(atm: Transaction, transactions: Transaction[]): Transaction | null {
+  const dir = atm.accountId === 'bank' ? 'transfer_out' : 'transfer_in';
+  const type = dir === 'transfer_out' ? 'expense' : 'income';
+  return (
+    transactions.find(
+      (t) =>
+        !t.deletedAt &&
+        t.type === type &&
+        t.method === 'bank_transfer' &&
+        t.bankSlot === 'efingo_push' &&
+        t.frontendSlot === null &&
+        !t.payeeId &&
+        isAtmPair(atm, dir, t.amount, t.occurredAt),
+    ) ?? null
+  );
 }
 
 function earlier(a: string, b: string): string {
