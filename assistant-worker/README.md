@@ -1,6 +1,6 @@
 # ImbrokeAF 助理 Worker（第 1～3 期）
 
-給 Muse 和 Claude 共用的 MCP 連接器。帳本永遠只讀；AI 唯一能做的「寫」是把帳送進收件匣，等你在 App 按確認才入帳。
+給 Muse 和 Claude 共用的 MCP 連接器。帳本永遠只讀；AI 唯一能做的「寫」是把帳送進收件匣：口頭記帳等你在 App 按確認才入帳；對帳補的（`source=reconcile`、銀行帳戶）在 App 打開時自動入帳，前後一天已有同金額的才要你確認（2026-12-22 起）。
 
 ## 安全設計
 
@@ -65,7 +65,7 @@ curl.exe -s -X POST https://imbroke-assistant.<子網域>.workers.dev/mcp `
 > 我說「剛花 80 買便當」：帳戶、時間、分類由你判斷，我沒提到才用現金、現在。呼叫 imbroke_propose，並告訴我「已送到 App，請按確認」。
 
 **每天對帳（第 3 期）**——讀信由 Muse（或你的 Claude）用 Gmail 連接器負責，助理 Worker 不碰信箱、也不保存信件內文。
-> 每天早上用 Gmail 找前一天寄來的「玉山網路銀行每日帳務訊息通知」（寄件人 service@info.esunbank.com；只有有帳務變動的日子才會寄，沒有信就跳過）。把信件內文原樣傳給 imbroke_reconcile 的 notice_text（一封信只傳一次）。把「銀行有、帳本沒有」列給我看；回報裡若有 noticeParse.warnings 也要告訴我。我說要補的，才用 imbroke_propose（source=reconcile）送出。不要保存任何信件內容。
+> 每天早上用 Gmail 找前一天寄來的「玉山網路銀行每日帳務訊息通知」（寄件人 service@info.esunbank.com；只有有帳務變動的日子才會寄，沒有信就跳過）。把信件內文原樣傳給 imbroke_reconcile 的 notice_text（一封信只傳一次）。把「銀行有、帳本沒有」列給我看；回報裡若有 noticeParse.warnings 也要告訴我。確定漏記的用 imbroke_propose（source=reconcile）送出，App 會自動入帳；不確定的先問我。不要保存任何信件內容。
 
 信件格式（已由使用者的助理確認）：`謹通知 您有 N 筆帳務通知，明細如下：` ＋ 表格 `類別｜通知訊息｜帳號｜日期｜幣別/金額｜備註`；「帳務異動-轉出」含 ATM 提款、繳費、轉帳、消費扣款，「帳務異動-轉入」含存款、收款、薪資；有逐筆明細但只有日期、沒有時間。解析出的筆數和信裡的「您有 N 筆」不符時會警告。補記時間預設該日中午，確認卡上你可以改。
 

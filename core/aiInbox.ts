@@ -61,6 +61,32 @@ export function buildAiTransaction(item: AiInboxItem, edits: AiConfirmEdits, now
   return tx;
 }
 
+/** 使用者 2026-12-22 同意自動入帳；在這之前送來的仍要手動確認。 */
+export const AUTO_BOOK_SINCE = '2026-12-22T10:30:00.000Z';
+
+/**
+ * 對帳補的帳能不能直接入帳：只限銀行帳戶、來源是對帳。前後一天已有同金額的帳（含已刪除、含 AI 補的）
+ * 就不自動記，留給使用者確認，避免重複或把使用者刪掉的帳加回來。
+ */
+export function canAutoBook(item: AiInboxItem, txs: Transaction[]): boolean {
+  if (item.source !== 'reconcile' || item.account !== 'bank' || item.status !== 'pending') return false;
+  if (!(item.amount > 0) || !(Date.parse(item.createdAt) >= Date.parse(AUTO_BOOK_SINCE))) return false;
+  const t0 = Date.parse(item.occurredAt);
+  if (!Number.isFinite(t0)) return false;
+  return !txs.some(
+    (t) =>
+      t.accountId === 'bank' &&
+      Math.abs(t.amount) === item.amount &&
+      Math.abs(Date.parse(t.occurredAt) - t0) <= 24 * 3600_000,
+  );
+}
+
+export function buildAutoTransaction(item: AiInboxItem, now: string): Transaction {
+  const tx = buildAiTransaction(item, { ...item }, now);
+  tx.note = ['對帳自動補', item.note].filter(Boolean).join('｜');
+  return tx;
+}
+
 /** 確認卡上的提醒：本機帳本在那個時間前後一天有沒有同帳戶、同金額的帳。 */
 export function findSimilarTx(
   txs: Transaction[],

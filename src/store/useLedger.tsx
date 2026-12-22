@@ -10,6 +10,8 @@ import {
   createIncome,
   createManualExpense,
   aiTxId,
+  buildAutoTransaction,
+  canAutoBook,
   buildAiTransaction,
   DEFAULT_SETTINGS,
   MemoryLedger,
@@ -1171,13 +1173,31 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         }
         shown.push(it);
       }
-      setAiInbox(shown);
+      // 對帳補的帳直接入帳；有疑慮的（前後一天已有同金額）留在待確認。
+      const ledger = new MemoryLedger(dataRef.current);
+      const now = new Date().toISOString();
+      const booked: AiInboxItem[] = [];
+      for (const it of shown) {
+        if (!canAutoBook(it, ledger.data.transactions)) continue;
+        ledger.upsert(buildAutoTransaction(it, now));
+        booked.push(it);
+      }
+      if (booked.length === 0) {
+        setAiInbox(shown);
+        return;
+      }
+      const uploading = persist(ledger.data);
+      const bookedIds = new Set(booked.map((i) => i.id));
+      setAiInbox(shown.filter((i) => !bookedIds.has(i.id)));
+      setLastToast(`✅ 對帳自動補了 ${booked.length} 筆`);
+      // 沒上傳成功就先不回報；上傳完成後由上面的自我修復補回報，不會重複記帳。
+      if (await uploading) for (const it of booked) await resolveAiItem(it.id, 'confirmed');
     } catch {
       // 連不上就維持原樣
     } finally {
       aiBusyRef.current = false;
     }
-  }, [assistantFetch, resolveAiItem]);
+  }, [assistantFetch, persist, resolveAiItem, setLastToast]);
 
   const confirmAiItem = useCallback(
     async (id: string, edits: AiConfirmEdits): Promise<boolean> => {

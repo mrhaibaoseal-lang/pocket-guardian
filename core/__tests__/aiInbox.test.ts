@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aiTxId, buildAiTransaction, computeBalances, DEFAULT_SETTINGS, emptyLedger, findSimilarTx, MemoryLedger } from '../index';
+import { aiTxId, buildAiTransaction, buildAutoTransaction, canAutoBook, computeBalances, DEFAULT_SETTINGS, emptyLedger, findSimilarTx, MemoryLedger } from '../index';
 import type { AiInboxItem } from '../index';
 
 const NOW = '2026-12-11T04:00:00.000Z';
@@ -48,5 +48,35 @@ describe('AI 待確認 → 本機交易', () => {
     expect(findSimilarTx([other], q)?.id).toBe('manual-1');
     expect(findSimilarTx([{ ...other, deletedAt: NOW }], q)).toBeNull();
     expect(findSimilarTx([{ ...other, occurredAt: '2026-12-08T00:00:00.000Z' }], q)).toBeNull();
+  });
+});
+
+describe('對帳補的帳自動入帳', () => {
+  const rec = (over = {}) =>
+    item({ id: 'ai-r1', account: 'bank', source: 'reconcile', amount: 200, item: '轉帳', note: '12/23 轉出', createdAt: '2026-12-24T02:50:00.000Z', occurredAt: '2026-12-23T04:00:00.000Z', ...over });
+  const at = '2026-12-24T03:00:00.000Z';
+
+  it('銀行對帳直接入帳，餘額會扣，重跑不會記兩次', () => {
+    const ledger = new MemoryLedger(emptyLedger());
+    const before = computeBalances(ledger.data.settings, ledger.data.transactions).bank;
+    expect(canAutoBook(rec(), ledger.data.transactions)).toBe(true);
+    const tx = buildAutoTransaction(rec(), at);
+    ledger.upsert(tx);
+    expect(tx.note).toBe('對帳自動補｜12/23 轉出');
+    expect(computeBalances(ledger.data.settings, ledger.data.transactions).bank).toBe(before - 200);
+    expect(canAutoBook(rec(), ledger.data.transactions)).toBe(false);
+  });
+
+  it('口頭、現金、同意之前送來的都要確認', () => {
+    expect(canAutoBook(rec({ source: 'verbal' }), [])).toBe(false);
+    expect(canAutoBook(rec({ account: 'cash' }), [])).toBe(false);
+    expect(canAutoBook(rec({ createdAt: '2026-12-22T10:12:09.525Z' }), [])).toBe(false);
+  });
+
+  it('前後一天有同金額（含已刪除、含 AI 補的）就留給使用者確認', () => {
+    const other = buildAutoTransaction(rec({ id: 'ai-r2' }), at);
+    expect(canAutoBook(rec(), [other])).toBe(false);
+    expect(canAutoBook(rec(), [{ ...other, deletedAt: at }])).toBe(false);
+    expect(canAutoBook(rec({ occurredAt: '2026-12-26T04:00:00.000Z' }), [other])).toBe(true);
   });
 });
