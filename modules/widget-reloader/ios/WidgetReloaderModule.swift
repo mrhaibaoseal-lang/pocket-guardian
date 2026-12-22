@@ -1,4 +1,5 @@
 import ExpoModulesCore
+import UserNotifications
 import WidgetKit
 
 /// Lets the app tell iOS "the cloud has new numbers, redraw the widgets now".
@@ -11,6 +12,11 @@ public class WidgetReloaderModule: Module {
       DispatchQueue.main.async {
         WidgetCenter.shared.reloadAllTimelines()
       }
+    }
+
+    // iOS shows the prompt only the first time; later calls do nothing.
+    Function("requestNotificationPermission") {
+      UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
   }
 }
