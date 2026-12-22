@@ -67,7 +67,7 @@ export const TOOLS = [
   {
     name: 'imbroke_reconcile',
     description:
-      '對帳（唯讀）：把銀行明細（你從對帳單／每日帳務通知解析出來的逐筆資料）和帳本的銀行帳戶比對，回傳「銀行有、帳本沒有」（可能漏記）和「帳本有、銀行沒有」。已處理刷卡入帳延遲、他行轉帳金額含手續費。amountDiffs 是帳本已有、但銀行實扣不同的刷卡（海外刷卡、退刷、捷運）：只補差額 diff（正數送 expense、負數送 income），不要整筆重記。結果只列給使用者看；使用者同意的才用 imbroke_propose 送進收件匣。',
+      '對帳（唯讀）：把銀行明細（你從對帳單／每日帳務通知解析出來的逐筆資料）和帳本的銀行帳戶比對，回傳「銀行有、帳本沒有」（可能漏記）和「帳本有、銀行沒有」。已處理刷卡入帳延遲、他行轉帳金額含手續費。amountDiffs 是帳本已有、但銀行實扣不同的刷卡（海外刷卡、退刷、捷運）：只補差額 diff（正數送 expense、負數送 income），不要整筆重記。結果只列給使用者看；確定是漏記或差額的才用 imbroke_propose（source=reconcile）送出，App 會自動入帳。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -101,7 +101,7 @@ export const TOOLS = [
   {
     name: 'imbroke_propose',
     description:
-      '送出一筆或多筆「待確認」的帳到使用者的 App 收件匣（不會直接入帳，使用者要在 App 按確認，確認前可改）。口頭記帳：帳戶、時間、分類由你從使用者的話判斷，沒提到才用預設（cash、現在）。對帳補記：source 用 reconcile。10 分鐘內相同內容會被忽略。',
+      '送出一筆或多筆帳到使用者的 App 收件匣。口頭記帳要使用者在 App 按確認才入帳，確認前可改；source=reconcile 且 account=bank 的，App 打開時會自動入帳（前後一天已有同金額的才要確認）。口頭記帳：帳戶、時間、分類由你從使用者的話判斷，沒提到才用預設（cash、現在）。對帳補記：只有銀行明細上查得到、而且確定漏記或有差額的才用 source=reconcile；不確定的用 verbal，讓使用者確認。10 分鐘內相同內容會被忽略。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -171,7 +171,7 @@ export async function handleRpc(msg: Rpc, deps: Deps, now: string) {
         capabilities: { tools: {} },
         serverInfo: { name: 'imbroke-assistant', version: '2.1.0' },
         instructions:
-          'ImbrokeAF 記帳助理。查詢都是唯讀；imbroke_propose 只會送「待確認」到使用者的 App，使用者按確認後才入帳，你無法改帳、刪帳或調預算。回答時附上資料更新時間。',
+          'ImbrokeAF 記帳助理。查詢都是唯讀；imbroke_propose 只會送到使用者的 App 收件匣：口頭的要使用者按確認才入帳，對帳確定漏記的由 App 自動入帳，你無法改帳、刪帳或調預算。回答時附上資料更新時間。',
       });
     case 'ping':
       return ok(msg.id, {});

@@ -49,8 +49,14 @@ export function describeItems(items: Pick<InboxItem, 'item' | 'amount' | 'kind'>
  * 大標題、圖示、分組由 PushHub 依 app＝imbroke 自動帶（ImbrokeAF），這裡不用給。
  * title＝副標題（這則要講什麼），body＝細節。
  */
-export function buildPush(kind: 'new' | 'remind', items: Pick<InboxItem, 'item' | 'amount' | 'kind'>[]): PushMsg {
+export function buildPush(
+  kind: 'new' | 'remind',
+  items: (Pick<InboxItem, 'item' | 'amount' | 'kind'> & Partial<Pick<InboxItem, 'source' | 'account'>>)[],
+): PushMsg {
   const what = describeItems(items);
+  if (kind === 'new' && items.length > 0 && items.every((i) => i.source === 'reconcile' && i.account === 'bank')) {
+    return { app: PUSH.app, title: `對帳找到 ${items.length} 筆要補`, body: `${what}，打開 App 會自動補上。`, open: PUSH.open, id: PUSH.id };
+  }
   return kind === 'remind'
     ? { app: PUSH.app, title: `還有 ${items.length} 筆帳沒確認`, body: `AI 12 小時前送來的帳（${what}）還沒確認，點這裡打開。`, open: PUSH.open, id: PUSH.id }
     : { app: PUSH.app, title: `AI 送來 ${items.length} 筆待確認`, body: `${what}，點這裡確認後才會入帳。`, open: PUSH.open, id: PUSH.id };
