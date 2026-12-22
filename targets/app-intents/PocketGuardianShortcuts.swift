@@ -29,8 +29,8 @@ enum ShortcutBannerMode: String, AppEnum {
 
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "頂部通知樣式")
     static var caseDisplayRepresentations: [ShortcutBannerMode: DisplayRepresentation] = [
-        .richSnippet: "✨ 黑曜毛玻璃字卡（捷徑預設）",
-        .nativeNotification: "🔔 iOS 原生橫幅推播（免按完成・4秒自動收起）"
+        .richSnippet: "✨ 黑曜毛玻璃字卡",
+        .nativeNotification: "🔔 iOS 原生橫幅推播（預設・點了直接開 App）"
     ]
 }
 
@@ -114,7 +114,7 @@ struct IngestNotificationIntent: AppIntent {
     @Parameter(title: "來源通道", default: .auto)
     var source: ShortcutSourceOption
 
-    @Parameter(title: "頂部通知樣式", default: .richSnippet)
+    @Parameter(title: "頂部通知樣式", default: .nativeNotification)
     var bannerMode: ShortcutBannerMode
 
     @Parameter(title: "Cloudflare Webhook 網址", default: "https://pocket-guardian-api.mr-haibaoseal.workers.dev/api/ingest")
@@ -301,6 +301,9 @@ struct IngestNotificationIntent: AppIntent {
 
         let sent = await ShortcutHTTPGuard.send(request, failPrefix: "❌ 沒記到")
         if let failure = sent.failure {
+            if bannerMode == .nativeNotification {
+                await sendNativeBanner(title: "⚠️ 這筆沒記到", subtitle: "", body: failure)
+            }
             let failModel = IngestSnippetModel(
                 status: "error",
                 badgeText: "沒記到",

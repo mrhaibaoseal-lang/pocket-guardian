@@ -33,6 +33,7 @@ import { PushedPage } from './src/components/ui/PushedPage';
 import { stripEmoji } from './src/components/ui/txVisual';
 import { DashboardScreen } from './src/screens/DashboardScreen';
 import { parseImbrokeLink } from './core';
+import { requestNotificationPermission } from './modules/widget-reloader';
 import { DebtsScreen } from './src/screens/DebtsScreen';
 import { SettingsAndSubsScreen } from './src/screens/SettingsAndSubsScreen';
 import { ShortcutsTestBenchScreen } from './src/screens/ShortcutsTestBenchScreen';
@@ -225,6 +226,11 @@ function MainShell() {
     pendingNavHandledRef.current = pendingNavSeq;
     refreshAiInbox().catch(() => undefined);
   }, [pendingNavSeq, ready, refreshAiInbox]);
+
+  // 捷徑記帳的通知由本 App 發出（點了直接開 App），要先在前景取得通知權限。
+  useEffect(() => {
+    requestNotificationPermission();
+  }, []);
 
   // Deep links from iOS Home Screen / Lock Screen widgets (myledger://...) and AI buttons (imbrokeaf://...)
   const handleDeepLink = useCallback(
