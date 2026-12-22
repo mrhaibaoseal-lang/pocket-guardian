@@ -5,7 +5,9 @@ import {
   createTransferFee,
   decideIngest,
   idempotencyKeyFor,
+  findAtmNotification,
   PAIR_WINDOW_MIN,
+  resolveAccountChange,
   splitTransaction,
   transferFeeKey,
 } from './dedupe';
@@ -615,7 +617,10 @@ export class MemoryLedger {
       sourceHint ??
       guessSource(raw.text ?? '') ??
       (raw.amount || raw.merchant ? 'wallet' : 'efingo');
-    const parsed = parseEvent(source, raw, now, this.data.settings.ownAccountSuffix);
+    const parsed = resolveAccountChange(
+      parseEvent(source, raw, now, this.data.settings.ownAccountSuffix),
+      this.data.transactions,
+    );
     const fingerprint = fingerprintOf(raw);
     const eventId = uuid();
     const at = Date.parse(parsed.occurredAt);
@@ -797,6 +802,13 @@ export class MemoryLedger {
     const idx = this.data.transactions.findIndex((t) => t.id === tx.id);
     if (idx >= 0) this.data.transactions[idx] = tx;
     else this.data.transactions.push(tx);
+  }
+
+  /** Record an ATM transaction, replacing the transfer its bank notification may have booked already. */
+  addAtm(created: Transaction[], now: string): void {
+    const notified = findAtmNotification(created[0], this.data.transactions);
+    if (notified) this.remove(notified.id, now);
+    created.forEach((t) => this.upsert(t));
   }
 
   update(id: string, patch: Partial<Transaction>): Transaction | null {

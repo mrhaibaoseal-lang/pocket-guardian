@@ -1,4 +1,4 @@
-import { taipeiLocalToIso } from './time';
+import { taipeiLocalToIso, taipeiMinutes } from './time';
 import type { EventSource, ParsedEvent } from './types';
 
 export interface RawInput {
@@ -26,6 +26,8 @@ export function normalizeText(text: string): string {
     .replace(/[＄]/g, '$')
     .replace(/[，]/g, ',')
     .replace(/[：]/g, ':')
+    // 玉山 prints dates with an en dash (2026–12–20).
+    .replace(/(\d)[‐‑‒–—−](?=\d)/g, '$1-')
     .replace(/\r\n?/g, '\n')
     .trim();
 }
@@ -877,10 +879,17 @@ export function parseAiStructuredText(
  * 玉山「台幣帳戶金額異動」通知（存／提）。這種通知的頁尾常有「行動銀行驗證碼」廣告字樣，
  * 必須在驗證碼判斷之前處理，否則整則會被當成驗證碼丟掉。
  * - 存：一律記成轉入收入（ATM／現金存款除外）。
- * - 提：只有摘要看得出是轉帳時才記成轉出；刷卡由「簽帳金融卡消費」通知負責，避免重複記帳。
+ * - 提：有摘要時，只有轉帳類才記成轉出；刷卡由「簽帳金融卡消費」通知負責，避免重複記帳。
+ * - 提、但沒有摘要（推播只有標題一行）：刷卡請款固定在下午 1 點多整批跳，那段時間略過；
+ *   其他時間當作轉出，記帳前再由 resolveAccountChange 和刷卡、ATM 紀錄比對。
  * 通知的金額是銀行實際扣款，跨行轉帳時已含手續費。
  */
 export const ACCOUNT_CHANGE_REASON = '玉山帳戶異動通知';
+/** Same notification as pushed to the lock screen: title only, so no 摘要 to tell a transfer from a card. */
+export const ACCOUNT_CHANGE_TITLE_ONLY = '玉山帳戶異動通知（沒有摘要）';
+/** 刷卡請款整批入帳的時段（台灣時間，實測 13:07～13:14）；13:29 已經有真的轉帳，所以不能再寬。 */
+const CARD_SETTLEMENT_FROM_MIN = 13 * 60;
+const CARD_SETTLEMENT_TO_MIN = 13 * 60 + 25;
 const ACCOUNT_CHANGE_HEAD =
   /(?:帳戶)?金額異動[^\n\d]{0,6}?(存|提)\s*(?:新?[台臺]幣|NT\$?|TWD)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?\s*元/;
 const ACCOUNT_CHANGE_TRANSFER_MEMO = /(轉帳|匯款|轉出|轉入|跨行|非約|約定|網銀|行動銀行|ATM轉)/;
@@ -916,8 +925,14 @@ export function parseAccountChange(p: ParsedEvent, text: string): ParsedEvent | 
   if (memo && ACCOUNT_CHANGE_CASH_MEMO.test(memo)) {
     return { ...res, kind: 'ignored', amount: null, reason: `帳戶異動（${memo}），存提款請用 App 的 ATM 記錄` };
   }
+  const minutes = taipeiMinutes(res.occurredAt);
+  const inCardBatch = minutes >= CARD_SETTLEMENT_FROM_MIN && minutes < CARD_SETTLEMENT_TO_MIN;
   if (dir === '存') {
-    return { ...res, kind: 'transfer_in', merchant: memo ? `轉入（${memo}）` : null };
+    if (memo) return { ...res, kind: 'transfer_in', merchant: `轉入（${memo}）` };
+    return { ...res, kind: 'transfer_in', reason: ACCOUNT_CHANGE_TITLE_ONLY, merchant: inCardBatch ? '刷卡退款' : null };
+  }
+  if (!memo && !inCardBatch) {
+    return { ...res, kind: 'transfer_out', reason: ACCOUNT_CHANGE_TITLE_ONLY, merchant: null };
   }
   if (memo && ACCOUNT_CHANGE_TRANSFER_MEMO.test(memo)) {
     return { ...res, kind: 'transfer_out', merchant: null };
@@ -928,7 +943,7 @@ export function parseAccountChange(p: ParsedEvent, text: string): ParsedEvent | 
     amount: null,
     reason: memo
       ? `帳戶支出異動（${memo}），刷卡由消費通知記帳，已略過避免重複`
-      : '帳戶支出異動但看不出是轉帳還是刷卡，已略過避免重複',
+      : '下午 1 點多的整批扣款是刷卡請款，消費當下已記過，已略過避免重複',
   };
 }
 

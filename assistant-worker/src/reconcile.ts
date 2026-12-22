@@ -3,6 +3,7 @@
  * 規則來自 reconcile/reconcile.py，再加上 2026-11 / 12 對帳學到的兩件事：
  *  - 銀行日期是「入帳日」，刷卡通常比消費日晚 2～4 天；
  *  - 他行轉帳的銀行金額 ＝ 本金 ＋ 手續費（10 或 15），帳本把手續費記成另一筆。
+ *  - 刷卡當下是授權金額，實扣可能不同：海外刷卡（備註「DB 卡」）會改匯率再加手續費，捷運先授權 1 元。
  */
 import { addDays, taipeiDate } from '../../core';
 import type { Transaction } from '../../core';
@@ -26,6 +27,11 @@ interface LedgerRow {
 }
 
 const FEES = [10, 15];
+/** 海外刷卡的入帳備註，手續費也是同一個備註。 */
+const FOREIGN_CARD = /DB\s*卡/;
+const TRANSIT = /大眾捷運|臺北大眾|台北大眾|捷運|Rapid Trans/i;
+/** 遇到週末，刷卡最晚約 10 天後才入帳。 */
+const CARD_MAX_DAYS = 10;
 
 function ledgerRows(txs: Transaction[]): LedgerRow[] {
   const out: LedgerRow[] = [];
@@ -59,6 +65,8 @@ export interface ReconcileResult {
   bankOnly: Array<BankRow & { suggestion: { kind: 'expense' | 'income'; account: 'bank'; amount: number; item: string; occurredAt: string } }>;
   /** 帳本有、銀行沒有。maybePending＝日期離明細結尾太近，可能還沒入帳。 */
   ledgerOnly: Array<{ id: string; date: string; direction: string; amount: number; label: string; maybePending: boolean }>;
+  /** 帳本記的是刷卡授權金額，和銀行實扣不同。diff＝實扣－帳本（正數要補支出，負數要補收入）。 */
+  amountDiffs: Array<{ id: string; date: string; label: string; ledgerAmount: number; bankAmount: number; diff: number; reason: string }>;
   notes: string[];
 }
 
@@ -75,7 +83,7 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
   const to = range?.to ?? rows.map((r) => r.date).sort().slice(-1)[0];
 
   // 帳本範圍多留前後幾天，容納刷卡入帳延遲與日期差一天。
-  const lo = addDays(from, -5);
+  const lo = addDays(from, -CARD_MAX_DAYS);
   const hi = addDays(to, 1);
   const ledger = ledgerRows(txs).filter((l) => l.date >= lo && l.date <= hi);
   const used = new Set<string>();
@@ -89,6 +97,18 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
   const pass = (list: typeof rows, fn: (b: (typeof rows)[number]) => boolean) => list.filter((b) => !fn(b));
   let matched = 0;
   let pending = rows;
+
+  // 0. 同一天刷卡扣款又退回：互相抵銷。先抽掉，免得退款的小額手續費去配到別筆
+  const refunded: typeof rows = [];
+  for (const back of pending.filter((b) => b.direction === '轉入' && FOREIGN_CARD.test(b.summary ?? ''))) {
+    const out = pending.find(
+      (b) => b.direction === '轉出' && b.date === back.date && b.amount === back.amount && FOREIGN_CARD.test(b.summary ?? '') && !refunded.includes(b),
+    );
+    if (!out) continue;
+    refunded.push(out, back);
+    matched += 2;
+  }
+  pending = pending.filter((b) => !refunded.includes(b));
 
   // 1. 日期、方向、金額完全一致
   pending = pass(pending, (b) => !!take((l) => l.date === b.date && l.dir === b.direction && l.amount === b.amount) && ++matched > 0);
@@ -117,6 +137,54 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
     }
     return false;
   });
+  // 5. 刷卡隔更久才入帳（週末）
+  const earlierCard = (b: { date: string }, l: LedgerRow) =>
+    l.card && l.dir === '轉出' && l.date <= b.date && l.date >= addDays(b.date, -CARD_MAX_DAYS);
+  pending = pass(pending, (b) => b.direction === '轉出' && !!take((l) => earlierCard(b, l) && l.amount === b.amount) && ++matched > 0);
+
+  const amountDiffs: ReconcileResult['amountDiffs'] = [];
+  const addDiff = (l: LedgerRow, bankAmount: number, reason: string) => {
+    if (bankAmount !== l.amount) {
+      amountDiffs.push({ id: l.id, date: l.date, label: l.label, ledgerAmount: l.amount, bankAmount, diff: bankAmount - l.amount, reason });
+    }
+  };
+  // 6. 海外刷卡：授權約是實扣的 1.05 倍（實測 63/60、103/98、240/229、348/332、263/250）；同一天剩下的小額「DB 卡」是手續費（約 1.5%）
+  const takeForeign = (b: (typeof rows)[number]) => {
+    const near = ledger
+      .filter((l) => !used.has(l.id) && earlierCard(b, l) && b.amount >= l.amount * 0.92 && b.amount <= l.amount * 0.98)
+      .sort((x, y) => Math.abs(x.amount - b.amount * 1.05) - Math.abs(y.amount - b.amount * 1.05));
+    return near.length ? take((l) => l.id === near[0].id) : null;
+  };
+  const foreign = pending.filter((b) => b.direction === '轉出' && FOREIGN_CARD.test(b.summary ?? '')).sort((a, b) => b.amount - a.amount);
+  const done = new Set<(typeof rows)[number]>();
+  for (const b of foreign) {
+    if (done.has(b)) continue;
+    const l = takeForeign(b);
+    if (!l) continue;
+    done.add(b);
+    matched += 1;
+    const fee = foreign.find((f) => !done.has(f) && f.date === b.date && f.amount <= Math.ceil(b.amount * 0.02));
+    if (fee) {
+      done.add(fee);
+      matched += 1;
+    }
+    addDiff(l, b.amount + (fee?.amount ?? 0), '海外刷卡實扣（含手續費）');
+  }
+  for (const b of refunded.filter((r) => r.direction === '轉出').sort((x, y) => y.amount - x.amount)) {
+    const l = takeForeign(b);
+    if (l) addDiff(l, 0, '刷卡已退回');
+  }
+
+  // 7. 捷運：刷卡當下只授權 1 元，之後才扣整天車資
+  for (const b of pending) {
+    if (done.has(b) || b.direction !== '轉出' || !TRANSIT.test(b.summary ?? '')) continue;
+    const l = take((x) => earlierCard(b, x) && x.amount === 1 && TRANSIT.test(x.label));
+    if (!l) continue;
+    done.add(b);
+    matched += 1;
+    addDiff(l, b.amount, '捷運實際車資');
+  }
+  pending = pending.filter((b) => !done.has(b));
   unmatched.push(...pending);
 
   const notes: string[] = [];
@@ -132,11 +200,13 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
   }));
   if (bankOnly.length) notes.push('銀行日期是入帳日，實際消費可能更早；補記前請跟使用者確認時間與品項。');
 
+  if (amountDiffs.length) notes.push('amountDiffs 是帳本已經有、但金額和銀行實扣不同的刷卡；補差額時 diff 正數送支出、負數送收入，不要整筆重記。');
+
   const cutoff = addDays(to, -4);
   const ledgerOnly = ledger
     .filter((l) => !used.has(l.id) && l.date >= from && l.date <= to)
     .map((l) => ({ id: l.id, date: l.date, direction: l.dir, amount: l.amount, label: l.label, maybePending: l.date > cutoff }));
   if (ledgerOnly.some((l) => l.maybePending)) notes.push('標記 maybePending 的帳本紀錄離明細結尾不到 4 天，可能只是銀行還沒入帳。');
 
-  return { range: { from, to }, bankRows: rows.length, matched, bankOnly, ledgerOnly, notes };
+  return { range: { from, to }, bankRows: rows.length, matched, bankOnly, ledgerOnly, amountDiffs, notes };
 }
