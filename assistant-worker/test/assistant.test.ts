@@ -269,6 +269,23 @@ describe('對帳', () => {
     expect(r.ledgerOnly).toEqual([]);
     expect(r.amountDiffs.map((d) => [d.ledgerAmount, d.bankAmount]).sort((a, b) => a[0] - b[0])).toEqual([[1, 60], [95, 0], [240, 232], [263, 253], [348, 336]]);
   });
+  it('轉帳不會配到同金額的刷卡；App 對帳補過的轉入不算漏記', () => {
+    const at = (d: string) => `${d}T04:00:00.000Z`;
+    const txs = [
+      bankTx({ amount: 200, method: 'debit_card', occurredAt: at('2026-12-24') }),
+      bankTx({ amount: 205, method: 'debit_card', occurredAt: at('2026-12-21') }),
+      bankTx({ type: 'adjustment', amount: 200, method: 'other', occurredAt: at('2026-12-26') }),
+    ];
+    const r = reconcile([
+      { date: '2026-12-24', direction: '轉出', amount: 205, summary: '連加*麥' },
+      { date: '2026-12-25', direction: '轉入', amount: 200, summary: '阮 * 豫' },
+      { date: '2026-12-26', direction: '轉出', amount: 200, summary: '阮 * 豫' },
+      { date: '2026-12-26', direction: '轉出', amount: 200, summary: '中信銀行' },
+    ], txs);
+    expect(r.matched).toBe(2);
+    expect(r.bankOnly.map((b) => [b.direction, b.summary])).toEqual([['轉出', '阮 * 豫'], ['轉出', '中信銀行']]);
+    expect(r.ledgerOnly.map((l) => l.amount)).toEqual([200]);
+  });
   it('同金額兩筆各對一筆；現金帳不參與；壞資料丟錯', () => {
     const txs = [bankTx({ amount: 20 }), bankTx({ amount: 20 }), tx({ amount: 20, accountId: 'cash' })];
     const rows = [{ date: '2026-12-05', direction: '轉出' as const, amount: 20 }, { date: '2026-12-05', direction: '轉出' as const, amount: 20 }, { date: '2026-12-05', direction: '轉出' as const, amount: 20 }];

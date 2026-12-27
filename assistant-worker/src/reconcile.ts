@@ -30,6 +30,9 @@ const FEES = [10, 15];
 /** 海外刷卡的入帳備註，手續費也是同一個備註。 */
 const FOREIGN_CARD = /DB\s*卡/;
 const TRANSIT = /大眾捷運|臺北大眾|台北大眾|捷運|Rapid Trans/i;
+/** 備註是遮罩的人名（阮 * 豫）或銀行名（中信銀行、國世銀）＝轉帳，不是刷卡。「連加*麥」是 LINE Pay 刷卡，不算。 */
+const TRANSFER = /^[\u4e00-\u9fff]\s*[*＊]+\s*[\u4e00-\u9fff]?$|銀(行)?$/;
+const isTransfer = (b: { summary?: string }) => TRANSFER.test((b.summary ?? '').trim());
 /** 遇到週末，刷卡最晚約 10 天後才入帳。 */
 const CARD_MAX_DAYS = 10;
 
@@ -42,7 +45,7 @@ function ledgerRows(txs: Transaction[]): LedgerRow[] {
     else if (t.type === 'income' && t.accountId === 'bank') dir = '轉入';
     else if (t.type === 'transfer' && t.accountId === 'bank') dir = '轉出';
     else if (t.type === 'transfer' && t.toAccountId === 'bank') dir = '轉入';
-    if (!dir) continue; // 校正餘額不參與比對
+    if (!dir) continue; // 校正餘額另外比對（步驟 8）
     const label = t.merchant ?? t.category ?? '';
     out.push({
       id: t.id,
@@ -93,6 +96,9 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
     return hit ?? null;
   };
 
+  // 轉帳不能配到刷卡：否則同金額的刷卡會把漏記的轉帳蓋掉
+  const fits = (b: BankRow, l: LedgerRow) => !(l.card && isTransfer(b));
+
   const unmatched: typeof rows = [];
   const pass = (list: typeof rows, fn: (b: (typeof rows)[number]) => boolean) => list.filter((b) => !fn(b));
   let matched = 0;
@@ -111,15 +117,15 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
   pending = pending.filter((b) => !refunded.includes(b));
 
   // 1. 日期、方向、金額完全一致
-  pending = pass(pending, (b) => !!take((l) => l.date === b.date && l.dir === b.direction && l.amount === b.amount) && ++matched > 0);
+  pending = pass(pending, (b) => !!take((l) => fits(b, l) && l.date === b.date && l.dir === b.direction && l.amount === b.amount) && ++matched > 0);
   // 2. 日期差一天
-  pending = pass(pending, (b) => !!take((l) => l.dir === b.direction && l.amount === b.amount && Math.abs(Date.parse(l.date) - Date.parse(b.date)) <= 86_400_000) && ++matched > 0);
+  pending = pass(pending, (b) => !!take((l) => fits(b, l) && l.dir === b.direction && l.amount === b.amount && Math.abs(Date.parse(l.date) - Date.parse(b.date)) <= 86_400_000) && ++matched > 0);
   // 3. 刷卡：消費日在入帳日前 2～4 天
   pending = pass(
     pending,
     (b) =>
       b.direction === '轉出' &&
-      !!take((l) => l.card && l.dir === '轉出' && l.amount === b.amount && l.date < b.date && l.date >= addDays(b.date, -4)) &&
+      !!take((l) => fits(b, l) && l.card && l.dir === '轉出' && l.amount === b.amount && l.date < b.date && l.date >= addDays(b.date, -4)) &&
       ++matched > 0,
   );
   // 4. 他行轉帳：銀行金額 ＝ 本金 ＋ 手續費，手續費在帳本是另一筆（也一起消耗掉）
@@ -140,7 +146,7 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
   // 5. 刷卡隔更久才入帳（週末）
   const earlierCard = (b: { date: string }, l: LedgerRow) =>
     l.card && l.dir === '轉出' && l.date <= b.date && l.date >= addDays(b.date, -CARD_MAX_DAYS);
-  pending = pass(pending, (b) => b.direction === '轉出' && !!take((l) => earlierCard(b, l) && l.amount === b.amount) && ++matched > 0);
+  pending = pass(pending, (b) => b.direction === '轉出' && !!take((l) => fits(b, l) && earlierCard(b, l) && l.amount === b.amount) && ++matched > 0);
 
   const amountDiffs: ReconcileResult['amountDiffs'] = [];
   const addDiff = (l: LedgerRow, bankAmount: number, reason: string) => {
@@ -185,6 +191,21 @@ export function reconcile(bank: BankRow[], txs: Transaction[], range?: { from?: 
     addDiff(l, b.amount, '捷運實際車資');
   }
   pending = pending.filter((b) => !done.has(b));
+
+  // 8. 使用者在 App 按「對帳」補的餘額校正：同方向同金額、在入帳日當天到 7 天內，就是已經補過
+  const adjustments = txs.filter((t) => !t.deletedAt && t.type === 'adjustment' && t.accountId === 'bank');
+  const usedAdjustments = new Set<string>();
+  pending = pass(pending, (b) => {
+    const signed = b.direction === '轉入' ? b.amount : -b.amount;
+    const hit = adjustments.find((t) => {
+      const d = taipeiDate(t.occurredAt);
+      return !usedAdjustments.has(t.id) && Math.round(t.amount) === signed && d >= b.date && d <= addDays(b.date, 7);
+    });
+    if (!hit) return false;
+    usedAdjustments.add(hit.id);
+    matched += 1;
+    return true;
+  });
   unmatched.push(...pending);
 
   const notes: string[] = [];
